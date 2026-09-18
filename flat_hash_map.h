@@ -203,8 +203,8 @@ struct flat_hash_map{
     return id == EMPTY;
   }
 
-  uint32_t find_locked(uint32_t b, uint64_t h, const K& key, uint32_t& prev_out) const noexcept{
-    uint32_t prev = EMPTY;
+  uint32_t find_locked(uint32_t b, uint64_t h, const K& key, uint32_t& prev) const noexcept{
+    prev = EMPTY;
     uint32_t id = bucket_heads[b];
     while(id != EMPTY){
       const Entry& e = flwb.datas[id];
@@ -214,7 +214,6 @@ struct flat_hash_map{
       prev = id;
       id = e.next;
     }
-    prev_out = prev;
     return id;
   }
   template <typename T>
@@ -344,14 +343,12 @@ struct flat_hash_map{
     store_shared(ne.value, value);
     __atomic_store_n(&ne.next, id == EMPTY ? bucket_heads[b] : flwb.datas[id].next, __ATOMIC_RELEASE);
     WriteGuard write_guard(bucket_sequences[b]);
-    if(id == EMPTY){
+    if(id == EMPTY || prev == EMPTY){
       __atomic_store_n(&bucket_heads[b], nid, __ATOMIC_RELEASE);
     }else{
-      if(prev == EMPTY){
-        __atomic_store_n(&bucket_heads[b], nid, __ATOMIC_RELEASE);
-      }else{
-        __atomic_store_n(&flwb.datas[prev].next, nid, __ATOMIC_RELEASE);
-      }
+      __atomic_store_n(&flwb.datas[prev].next, nid, __ATOMIC_RELEASE);
+    }
+    if(id != EMPTY){
       spares[ti].id = id;
     }
     if(inserted){
