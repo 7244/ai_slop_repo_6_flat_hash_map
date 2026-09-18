@@ -33,7 +33,7 @@ map->init_creator(seed);
 
 // Attachers use the same template instantiation and build/layout:
 if (!map->is_initialized()) {
-  // Not ready or incompatible. Never re-run init_creator on a live map.
+  // Not ready. Never re-run init_creator on a live map.
 }
 
 auto r = map->insert(actor, key, value);
@@ -52,7 +52,7 @@ map->iterate([](const MyKey& k, MyVal& copied_value) {});
   flags match `BPF_ANY=0`, `BPF_NOEXIST=1`, `BPF_EXIST=2`. Other flags are invalid.
 - `erase(actor, key)`: delete or report absent.
 - `lookup(key)`: return a value pointer; const overload returns `const V*`.
-- `lookup_copy(key, out)`: version-validated copy, leaving `out` untouched when
+- `lookup_copy(key, out)`: sequence-validated copy, leaving `out` untouched when
   absent.
 - `iterate(callback)`: weakly consistent enumeration of **copies**, with at
   most `Capacity` callbacks.
@@ -101,18 +101,19 @@ Keys stored in the map are immutable while published.
 `lookup`, `lookup_copy`, and iteration acquire **no locks** and perform **no
 writes to shared memory**. They optimistically traverse atomic bucket heads,
 hashes, key bytes, and links, accepting a result only when the bucket's 64-bit
-version is the same even number before and after the read. A changed version
-or a walk exceeding the maximum live chain length causes a retry, never a
-false miss. Only writers acquire bucket locks or use the allocator.
+mutation counter is the same even number before and after the read. A changed
+counter or a walk exceeding the maximum live chain length causes a retry, never
+a false miss. Only writers acquire bucket locks or use the allocator.
 
-Writers initialize the unpublished entry before setting the bucket version odd,
-then publish its index and restore the even version. Deletion brackets the
-unlink with the same version changes and immediately returns the old index to
+Writers initialize the unpublished entry before setting the bucket sequence odd,
+then publish its index and restore an even sequence. Deletion brackets the
+unlink with the same counter changes and immediately returns the old index to
 the deleting actor's allocator cache. Readers can retry indefinitely under
-continuous writes or wait for a paused writer's odd version; this is lockless optimistic reading,
-not a wait-free or formal lock-free progress guarantee. Merely holding a writer
-lock without starting publication does not stop readers. As with any finite
-sequence counter, a read must not span a complete wrap (2^63 bucket mutations).
+continuous writes or wait for a paused writer's odd sequence; this is lockless
+optimistic reading, not a wait-free or formal lock-free progress guarantee.
+Merely holding a writer lock without starting publication does not stop readers.
+As with any finite sequence counter, a read must not span a complete wrap
+(2^63 bucket mutations).
 
 Every shared metadata write uses release ordering, and optimistic metadata
 reads use acquire ordering. Key/value copies use whole-object atomic stores and
@@ -121,15 +122,15 @@ size, including scalar wrappers and fixed arrays meeting those requirements.
 Other types use bytewise atomic copies. Key comparison uses the same access
 width as key publication. Release-publishing an index makes the initialized
 entry visible. A reader observing a changed link also observes the preceding
-odd-version store, causing its old snapshot to fail validation. Reading the
-completed even version first makes preceding publication visible.
+odd-sequence store, causing its old snapshot to fail validation. Reading the
+completed even sequence first makes preceding publication visible.
 
 For reuse, the old unlink precedes new slot initialization through `flwb`'s
 block exchange or the actor's exclusive ownership of its cache/spare. A reader
 holding an old index that observes newly initialized bytes must therefore reject
-the old bucket version. No pointer/entry reclamation domain is needed for
+the old bucket sequence. No pointer/entry reclamation domain is needed for
 traversal because the entry array is never freed while the map is attached.
-Plain `memcpy` is used only for local/caller-owned copies; version
+Plain `memcpy` is used only for local/caller-owned copies; sequence
 validation alone would not make concurrent plain shared-memory copies valid
 C++ accesses. See [the bytewise atomic-copy rationale](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2020/p1478r5.html).
 
@@ -144,7 +145,7 @@ insert/replace/delete operations. For a value satisfying `whole_atomic_copy<V>`,
 each copy is also a single atomic load: an in-place atomic update of the same
 width over the entire value cannot tear. This includes a struct containing only
 one `uint32_t`, updated through that member with a 32-bit atomic operation.
-Such updates still bypass the bucket version and require the caller to keep
+Such updates still bypass the bucket mutation counter and require the caller to keep
 the entry present and unreplaced while using its pointer.
 
 Smaller field updates within a whole-atomically copied value, or wider field
@@ -168,11 +169,11 @@ quadratic, so size the bucket array for the workload.
 
 ```text
 bucket_heads[BucketCount] -> Entry IDs
-bucket_versions[BucketCount] even = stable, odd = publication in progress
+bucket_sequences[BucketCount] even = stable, odd = publication in progress
 writer_locks[BucketCount] one writer per bucket, independent across buckets
 flwb<Entry>              preallocated entries + per-actor allocation/recycling
 spares[MaxThreads]       replacement Entry ID + allocator mapping base per actor
-live_count, hash_seed, initialization header
+live_count, hash_seed, initialization marker
 
 Entry = { cached_hash, key, value, next_entry_id }
 ```
@@ -192,12 +193,12 @@ access to the old mapping and no reader registration or reader writes.
 - Replacement initializes the actor's spare, publishes it in the old entry's
   position, and makes the old ID that actor's new spare. It neither allocates
   nor changes the live count, so full-capacity replacement keeps working.
-- Deletion unlinks the entry, restores the even bucket version, returns its ID
+- Deletion unlinks the entry, restores an even bucket sequence, returns its ID
   with `produce_unsafe`, then decrements the live count. No reader must finish
   before the entry is recycled. A required block exchange can spin after unlink;
   readers can already traverse the updated bucket during that exchange.
-- IDs are never dropped, and there is no retirement queue. The v1 compatibility
-  methods `reclaim(actor)` and `lost()` both return zero.
+- IDs are never dropped, and there is no retirement queue. The methods
+  `reclaim(actor)` and `lost()` both return zero.
 
 Let `T=MaxThreads`, `C=Capacity`, and let `B` be the block size selected by
 upstream `flwb_t<Entry,T,C,BlockDivisor>`. The map needs at least
@@ -229,13 +230,8 @@ reinitialize the object. The backend owns segment lifetime,
 layout/build fingerprint validation, and process-death recovery. Lock ownership
 is not recoverable by resetting a lock after a timeout.
 
-Format/protocol version 6 uses the original upstream allocator, changes storage
-sizing, and adds per-actor cache-base metadata. Rebuild all participants and
-recreate older shared segments. Version 5 introduced per-bucket writer locks
-and removed the global pool lock and recycled chain. Version 4 introduced
-size-aware atomic copies; version 3 added bucket versions. The initialization
-header is a readiness/version check, not a complete type/build fingerprint.
-Supported targets must have native
+`is_initialized()` checks the initialization marker. Participants use the same
+template instantiation and build/layout. Supported targets must have native
 lock-free 8/32/64-bit atomics.
 
 ## Verification
@@ -275,4 +271,4 @@ erase/insert traffic. Allocator workloads compare unmodified upstream `flwb`
 with a tagged CAS free stack, both for individual allocate/return pairs and
 1024-ID bursts that force
 `flwb` block exchanges. Run binaries sequentially on the same machine when
-comparing versions; timings are workload- and topology-dependent.
+comparing builds; timings are workload- and topology-dependent.

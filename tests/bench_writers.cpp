@@ -189,7 +189,7 @@ int main(int argc, char** argv){
     std::fprintf(stderr, "usage: %s map|alloc\n", argv[0]);
     return 1;
   }
-  std::printf("map version=%llu bytes=%zu\n", (unsigned long long)Map::Version, sizeof(Map));
+  std::printf("map bytes=%zu\n", sizeof(Map));
   for(unsigned threads : {1u, 4u, 8u}){
     if(std::strcmp(argv[1], "map") == 0){
       map_bench(false, threads);

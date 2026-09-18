@@ -65,11 +65,10 @@ struct flat_hash_map{
   static_assert(storage_t::data_amount < (uintptr_t)EMPTY);
 
   static constexpr uint64_t Magic = 0x464C42574D4150ULL;
-  static constexpr uint64_t Version = 6;
 
   storage_t flwb;
   uint32_t bucket_heads[BucketCount];
-  uint64_t bucket_versions[BucketCount];
+  uint64_t bucket_sequences[BucketCount];
   uint32_t writer_locks[BucketCount];
   struct alignas(storage_t) Spare{
     uintptr_t blocks_base;
@@ -78,7 +77,6 @@ struct flat_hash_map{
   alignas(storage_t) uint64_t live_count;
   alignas(storage_t) uint64_t hash_seed;
   uint64_t magic;
-  uint64_t version;
 
   static constexpr uint64_t hash_mix64(uint64_t h, uint64_t v) noexcept{
     return h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
@@ -131,28 +129,28 @@ struct flat_hash_map{
     LockGuard& operator=(const LockGuard&) = delete;
   };
 
-  struct VersionGuard{
+  struct WriteGuard{
     uint64_t& word;
     uint64_t before;
-    explicit VersionGuard(uint64_t& w) noexcept : word(w), before(__atomic_load_n(&w, __ATOMIC_RELAXED)){
+    explicit WriteGuard(uint64_t& w) noexcept : word(w), before(__atomic_load_n(&w, __ATOMIC_RELAXED)){
       __atomic_store_n(&word, before + 1, __ATOMIC_RELEASE);
     }
-    ~VersionGuard(){ __atomic_store_n(&word, before + 2, __ATOMIC_RELEASE); }
-    VersionGuard(const VersionGuard&) = delete;
-    VersionGuard& operator=(const VersionGuard&) = delete;
+    ~WriteGuard(){ __atomic_store_n(&word, before + 2, __ATOMIC_RELEASE); }
+    WriteGuard(const WriteGuard&) = delete;
+    WriteGuard& operator=(const WriteGuard&) = delete;
   };
 
   uint64_t read_begin(uint32_t b) const noexcept{
     for(;;){
-      uint64_t v = __atomic_load_n(&bucket_versions[b], __ATOMIC_ACQUIRE);
-      if(!(v & 1)){
-        return v;
+      uint64_t sequence = __atomic_load_n(&bucket_sequences[b], __ATOMIC_ACQUIRE);
+      if(!(sequence & 1)){
+        return sequence;
       }
       spin_pause();
     }
   }
-  bool read_valid(uint32_t b, uint64_t v) const noexcept{
-    return __atomic_load_n(&bucket_versions[b], __ATOMIC_ACQUIRE) == v;
+  bool read_valid(uint32_t b, uint64_t sequence) const noexcept{
+    return __atomic_load_n(&bucket_sequences[b], __ATOMIC_ACQUIRE) == sequence;
   }
 
   template <typename T>
@@ -192,10 +190,10 @@ struct flat_hash_map{
   }
 
   // A failed/changed walk is retried, never reported as a missing key.
-  bool find_read(uint32_t b, uint64_t h, const K& key, uint64_t v, uint32_t& id) const noexcept{
+  bool find_read(uint32_t b, uint64_t h, const K& key, uint64_t sequence, uint32_t& id) const noexcept{
     id = __atomic_load_n(&bucket_heads[b], __ATOMIC_ACQUIRE);
     for(uintptr_t steps = 0; id != EMPTY && steps < Capacity; ++steps){
-      if(!read_valid(b, v)){
+      if(!read_valid(b, sequence)){
         return false;
       }
       const Entry& e = flwb.datas[id];
@@ -235,9 +233,9 @@ struct flat_hash_map{
     uint64_t h = hash_for(key);
     uint32_t b = bucket_of(h);
     for(;;){
-      uint64_t v = read_begin(b);
+      uint64_t sequence = read_begin(b);
       uint32_t id;
-      if(!find_read(b, h, key, v, id) || !read_valid(b, v)){
+      if(!find_read(b, h, key, sequence, id) || !read_valid(b, sequence)){
         continue;
       }
       if(id == EMPTY){
@@ -250,16 +248,16 @@ struct flat_hash_map{
     uint64_t h = hash_for(key);
     uint32_t b = bucket_of(h);
     for(;;){
-      uint64_t v = read_begin(b);
+      uint64_t sequence = read_begin(b);
       uint32_t id;
-      if(!find_read(b, h, key, v, id)){
+      if(!find_read(b, h, key, sequence, id)){
         continue;
       }
       V snapshot;
       if(id != EMPTY){
         load_shared(snapshot, flwb.datas[id].value);
       }
-      if(!read_valid(b, v)){
+      if(!read_valid(b, sequence)){
         continue;
       }
       if(id == EMPTY){
@@ -349,7 +347,7 @@ struct flat_hash_map{
     store_shared(ne.key, key);
     store_shared(ne.value, value);
     __atomic_store_n(&ne.next, id == EMPTY ? bucket_heads[b] : flwb.datas[id].next, __ATOMIC_RELEASE);
-    VersionGuard version_guard(bucket_versions[b]);
+    WriteGuard write_guard(bucket_sequences[b]);
     if(id == EMPTY){
       __atomic_store_n(&bucket_heads[b], nid, __ATOMIC_RELEASE);
     }else{
@@ -384,7 +382,7 @@ struct flat_hash_map{
     }
     bind_writer(ti);
     {
-      VersionGuard version_guard(bucket_versions[b]);
+      WriteGuard write_guard(bucket_sequences[b]);
       if(prev == EMPTY){
         __atomic_store_n(&bucket_heads[b], flwb.datas[id].next, __ATOMIC_RELEASE);
       }else{
@@ -398,11 +396,11 @@ struct flat_hash_map{
 
   bool next_copy(uint32_t b, const K* previous, K& key, V& value) const noexcept{
     for(;;){
-      uint64_t v = read_begin(b);
+      uint64_t sequence = read_begin(b);
       uint32_t id = __atomic_load_n(&bucket_heads[b], __ATOMIC_ACQUIRE);
       if(previous){
         uint32_t p;
-        if(!find_read(b, hash_for(*previous), *previous, v, p)){
+        if(!find_read(b, hash_for(*previous), *previous, sequence, p)){
           continue;
         }
         if(p != EMPTY){
@@ -413,7 +411,7 @@ struct flat_hash_map{
         load_shared(key, flwb.datas[id].key);
         load_shared(value, flwb.datas[id].value);
       }
-      if(read_valid(b, v)){
+      if(read_valid(b, sequence)){
         return id != EMPTY;
       }
     }
@@ -445,7 +443,7 @@ struct flat_hash_map{
   static constexpr uintptr_t slot_capacity() noexcept{
     return storage_t::data_amount;
   }
-  // Compatibility with v1 callers: recycling is now immediate and lossless.
+  // Recycling is immediate and lossless.
   static constexpr uint64_t lost() noexcept{ return 0; }
   static constexpr uintptr_t reclaim(uintptr_t) noexcept{ return 0; }
 
@@ -465,7 +463,7 @@ struct flat_hash_map{
     new (&flwb) storage_t();
     for(uintptr_t i = 0; i < BucketCount; ++i){
       bucket_heads[i] = EMPTY;
-      bucket_versions[i] = 0;
+      bucket_sequences[i] = 0;
       writer_locks[i] = 0;
     }
     for(uintptr_t i = 0; i < MaxThreads; ++i){
@@ -474,13 +472,9 @@ struct flat_hash_map{
     }
     live_count = 0;
     hash_seed = seed;
-    version = Version;
     __atomic_store_n(&magic, Magic, __ATOMIC_RELEASE);
   }
   bool is_initialized() const noexcept{
-    if(__atomic_load_n(&magic, __ATOMIC_ACQUIRE) != Magic){
-      return false;
-    }
-    return version == Version;
+    return __atomic_load_n(&magic, __ATOMIC_ACQUIRE) == Magic;
   }
 };
