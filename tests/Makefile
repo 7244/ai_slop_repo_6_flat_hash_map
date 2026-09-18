@@ -8,9 +8,9 @@ OPT = -O2
 INC = -I..
 BUILD = build
 
-TESTS = test_flwb test_basic test_backend test_concurrent test_churn test_multiproc
+TESTS = test_flwb test_basic test_backend test_atomic_copy test_writers test_concurrent test_churn test_multiproc
 
-.PHONY: all test clean
+.PHONY: all test bench clean
 
 all: $(addprefix $(BUILD)/,$(TESTS))
 
@@ -24,9 +24,15 @@ test: all
 	$(BUILD)/test_flwb
 	$(BUILD)/test_basic
 	$(BUILD)/test_backend
+	$(BUILD)/test_atomic_copy
+	$(BUILD)/test_writers
 	$(BUILD)/test_concurrent
 	$(BUILD)/test_churn
 	$(BUILD)/test_multiproc
+
+bench: $(BUILD)/bench_writers
+	$(BUILD)/bench_writers alloc
+	$(BUILD)/bench_writers map
 
 clean:
 	rm -rf $(BUILD)

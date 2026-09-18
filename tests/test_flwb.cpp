@@ -1,10 +1,11 @@
 #include <cstdio>
 #include <cstdint>
+#include <cstddef>
 #include <thread>
 #include <atomic>
 #include "flwb.h"
 
-static int failures = 0;
+static std::atomic<int> failures{0};
 #define CHECK(c) do{ if(!(c)){ std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } }while(0)
 
 constexpr uintptr_t TN = 4;
@@ -19,10 +20,9 @@ int main(){
     (unsigned long long)F::data_per_block, (unsigned long long)F::data_amount);
 
   static uint32_t ids[F::data_amount];
-  uintptr_t n = 0;
-  uint32_t id;
-  while(f->try_consume_unsafe(0, &id)){
-    ids[n++] = id;
+  constexpr uintptr_t n = F::data_amount - (TN - 1) * F::data_per_block;
+  for(uintptr_t i = 0; i < n; ++i){
+    ids[i] = f->consume_unsafe(0);
   }
   CHECK(n > 0);
   static unsigned char seen[F::data_amount];
@@ -32,13 +32,11 @@ int main(){
     seen[ids[i]] = 1;
     f->datas[ids[i]] = (uint64_t)ids[i] * 3 + 1;
   }
-  // exhausted pool reports false instead of spinning
-  CHECK(!f->try_consume_unsafe(0, &id));
+  // Upstream consume is unbounded; other actors retain their initial blocks.
   for(uintptr_t i = 0; i < n; ++i){
     CHECK(f->datas[ids[i]] == (uint64_t)ids[i] * 3 + 1);
-    CHECK(f->try_produce_unsafe(0, ids[i]));
+    f->produce_unsafe(0, ids[i]);
   }
-  // unsafe API still works on top
   for(uintptr_t i = 0; i < n; ++i){
     uint32_t x = f->consume_unsafe(1);
     f->datas[x] = x;
@@ -46,21 +44,23 @@ int main(){
   }
 
   std::atomic<uint64_t> ok{0};
-  std::atomic<uint64_t> fail{0};
+  static std::atomic<bool> owned[F::data_amount];
   std::thread ts[TN];
   for(uintptr_t t = 0; t < TN; ++t){
-    ts[t] = std::thread([t, f, &ok, &fail]{
-      for(int k = 0; k < 20000; ++k){
-        uint32_t x;
-        if(f->try_consume_unsafe(t, &x)){
+    ts[t] = std::thread([t, f, &ok]{
+      uint32_t batch[2 * F::data_per_block + 1];
+      for(int k = 0; k < 100; ++k){
+        for(auto& x : batch){
+          x = f->consume_unsafe(t);
+          CHECK(x < F::data_amount);
+          CHECK(!owned[x].exchange(true));
           f->datas[x] = t;
-          if(f->try_produce_unsafe(t, x)){
-            ++ok;
-          }else{
-            ++fail;
-          }
-        }else{
-          ++fail;
+        }
+        for(auto x : batch){
+          CHECK(f->datas[x] == t);
+          CHECK(owned[x].exchange(false));
+          f->produce_unsafe(t, x);
+          ++ok;
         }
       }
     });
@@ -68,13 +68,13 @@ int main(){
   for(auto& t : ts){
     t.join();
   }
-  CHECK(ok.load() > 0);
-  std::printf("ok=%llu fail=%llu\n", (unsigned long long)ok.load(), (unsigned long long)fail.load());
+  CHECK(ok.load() == TN * 100 * (2 * F::data_per_block + 1));
+  std::printf("ok=%llu\n", (unsigned long long)ok.load());
 
   if(failures == 0){
     std::printf("FLWB PASS\n");
     return 0;
   }
-  std::printf("FLWB %d FAILURES\n", failures);
+  std::printf("FLWB %d FAILURES\n", failures.load());
   return 1;
 }

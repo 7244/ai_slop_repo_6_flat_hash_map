@@ -1,12 +1,31 @@
 # flat hash map
 
 Fixed-capacity concurrent hash map for shared memory, header-only gnu++23.
-It uses index-linked bucket chains and embedded `flwb` storage. There are no
-heap allocations or process-local pointers in the map's own metadata.
+It uses index-linked bucket chains and embedded `flwb` storage, with no heap
+allocations. The map rebinds upstream allocator cache pointers when a writer
+uses a different shared-memory mapping.
+
+## Dependency and editable files
+
+**Editable code is limited to `flat_hash_map.h` and `tests/*`. Do not modify
+other code files.** Documentation and dependency ignore rules may be maintained
+in `README.md` and `.gitignore`.
+
+`flwb.h` is an external dependency from [7244/flwb](https://github.com/7244/flwb).
+Use the original upstream header without modifications and keep it in
+`.gitignore`. All hash-map-specific adaptation belongs in `flat_hash_map.h`.
+The tested upstream revision is `a85dcfa0179e214a4d16b5e95c8936abe1cfc8eb`:
+
+```sh
+curl -fL https://raw.githubusercontent.com/7244/flwb/a85dcfa0179e214a4d16b5e95c8936abe1cfc8eb/flwb.h -o flwb.h
+make -C tests test
+```
+
+## Usage
 
 ```cpp
 using Map = flat_hash_map<MyKey, MyVal,
-  /*BucketCount*/ 2048, /*LockCount*/ 64,
+  /*BucketCount*/ 2048, /*LegacyLockCount*/ 64,
   /*Capacity*/ 60000, /*MaxThreads*/ 8>;
 
 // One creator, on fresh shared memory, before publishing it to attachers:
@@ -53,6 +72,14 @@ where its callers require a completed operation; it must not treat contention
 as an existing key, a missing key, or exhausted capacity. Invalid actor IDs and
 flags report `invalid` and should not be retried.
 
+Each bucket has its own writer lock. The `LockCount` template argument is kept
+for source compatibility, but no longer groups unrelated buckets under a lock.
+Allocation and recycling call upstream `consume_unsafe` / `produce_unsafe`.
+These usually access only the actor's cache; whole-block exchanges use the
+upstream atomic rings and may spin behind another writer's unfinished exchange.
+Capacity reservation uses a CAS loop on the live count. `contention` reports a
+busy bucket lock; there is no global allocation or block-exchange lock.
+
 ## Keys and values
 
 `K` and `V` must be trivially copyable and default constructible; fixed arrays
@@ -76,25 +103,33 @@ writes to shared memory**. They optimistically traverse atomic bucket heads,
 hashes, key bytes, and links, accepting a result only when the bucket's 64-bit
 version is the same even number before and after the read. A changed version
 or a walk exceeding the maximum live chain length causes a retry, never a
-false miss. Only writers acquire the bucket-group and pool locks.
+false miss. Only writers acquire bucket locks or use the allocator.
 
-Writers set the bucket version odd before changing any published state, then
-even after finishing. Readers can retry indefinitely under continuous writes
-or wait for a paused writer's odd version; this is lockless optimistic reading,
+Writers initialize the unpublished entry before setting the bucket version odd,
+then publish its index and restore the even version. Deletion brackets the
+unlink with the same version changes and immediately returns the old index to
+the deleting actor's allocator cache. Readers can retry indefinitely under
+continuous writes or wait for a paused writer's odd version; this is lockless optimistic reading,
 not a wait-free or formal lock-free progress guarantee. Merely holding a writer
 lock without starting publication does not stop readers. As with any finite
 sequence counter, a read must not span a complete wrap (2^63 bucket mutations).
 
 Every shared metadata write uses release ordering, and optimistic metadata
-reads use acquire ordering. Key/value copies use bytewise atomic stores and
-loads, including when reinitializing a reused slot. If a reader observes any
-newly written byte or link, the preceding odd-version store happens before its
-final version check, which rejects the old snapshot. Reading the completed
-even version first makes preceding publication visible. This also covers
-cross-bucket reuse: the previous unlink precedes reuse through the pool lock
-or the actor's exclusive ownership of its spare. No pointer/entry reclamation
-domain is needed for traversal because the entry array is never freed while
-the map is attached. Plain `memcpy` is used only for local/caller-owned copies; version
+reads use acquire ordering. Key/value copies use whole-object atomic stores and
+loads for native lock-free 1/2/4/8-byte types whose alignment is at least their
+size, including scalar wrappers and fixed arrays meeting those requirements.
+Other types use bytewise atomic copies. Key comparison uses the same access
+width as key publication. Release-publishing an index makes the initialized
+entry visible. A reader observing a changed link also observes the preceding
+odd-version store, causing its old snapshot to fail validation. Reading the
+completed even version first makes preceding publication visible.
+
+For reuse, the old unlink precedes new slot initialization through `flwb`'s
+block exchange or the actor's exclusive ownership of its cache/spare. A reader
+holding an old index that observes newly initialized bytes must therefore reject
+the old bucket version. No pointer/entry reclamation domain is needed for
+traversal because the entry array is never freed while the map is attached.
+Plain `memcpy` is used only for local/caller-owned copies; version
 validation alone would not make concurrent plain shared-memory copies valid
 C++ accesses. See [the bytewise atomic-copy rationale](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2020/p1478r5.html).
 
@@ -104,12 +139,20 @@ period guarantee**. Unsynchronized access through an old pointer can race with
 slot initialization and can observe another key's value. This is the accepted
 `flwb` value-memory contract, not a promise of a race-free C++ value snapshot.
 
-`lookup_copy` validates its copied value against map insert/replace/delete
-operations. It does not synchronize in-place writes through previously returned
-pointers: those bypass the bucket version. The caller owns field atomics/locking
-and any multi-field snapshot protocol. In particular, wider field atomics are
-not a portable substitute for synchronization with bytewise value copies;
-coordinate such writes with copying or use a caller-owned field-wise snapshot.
+`lookup_copy` and iteration validate their copied values against map
+insert/replace/delete operations. For a value satisfying `whole_atomic_copy<V>`,
+each copy is also a single atomic load: an in-place atomic update of the same
+width over the entire value cannot tear. This includes a struct containing only
+one `uint32_t`, updated through that member with a 32-bit atomic operation.
+Such updates still bypass the bucket version and require the caller to keep
+the entry present and unreplaced while using its pointer.
+
+Smaller field updates within a whole-atomically copied value, or wider field
+updates within a bytewise-copied value, do not meet this matching-width contract.
+The caller owns synchronization for those cases and any multi-field snapshot
+protocol. Coordinate such writes with copying or use a caller-owned field-wise
+snapshot. A multi-byte value using bytewise copies is not an atomic snapshot of
+in-place writes, even when those writes are individually atomic.
 
 Iteration validates a copied key/value pair before calling the callback,
 without acquiring a lock. The callback may reenter the map or throw;
@@ -126,62 +169,85 @@ quadratic, so size the bucket array for the workload.
 ```text
 bucket_heads[BucketCount] -> Entry IDs
 bucket_versions[BucketCount] even = stable, odd = publication in progress
-writer_locks[LockCount]   writer-only, shared by groups of buckets
-flwb<Entry>              preallocated entries + initial free-slot allocator
-spares[MaxThreads]       one reserved replacement Entry ID per actor
-pool_lock, recycled_head deleted entries available for reinsertion
+writer_locks[BucketCount] one writer per bucket, independent across buckets
+flwb<Entry>              preallocated entries + per-actor allocation/recycling
+spares[MaxThreads]       replacement Entry ID + allocator mapping base per actor
 live_count, hash_seed, initialization header
 
 Entry = { cached_hash, key, value, next_entry_id }
 ```
 
-Links and caches contain 32-bit indexes (`UINT32_MAX` is empty/end). Every
-concurrent mutation actor needs its own index below `MaxThreads`, unique
-across processes. Reads do not need an actor index. Actor indexes can be reused
-after the previous owner has finished all operations.
+Bucket links and allocator free IDs are 32-bit indexes (`UINT32_MAX` is empty/end
+for bucket links). Upstream's per-actor cache cursors are pointers. Every
+concurrent mutation actor needs its own index below `MaxThreads`, unique across
+processes. Reads do not need an actor index. Actor indexes can be reused after
+the previous owner has finished all operations, with synchronization between
+owners. Before using a cache through another mapping, the map rebases that
+actor's four pointers using a recorded block-array base. This requires no
+access to the old mapping and no reader registration or reader writes.
 
-- An insert takes a recycled ID or consumes an initial `flwb` slot. The pool
-  lock serializes allocation and capacity accounting.
+- An insert reserves a live entry with CAS and consumes an ID from `flwb`.
+  The storage bound below prevents allocator exhaustion. Nothing can report
+  failure after capacity is reserved, although a ring exchange can spin.
 - Replacement initializes the actor's spare, publishes it in the old entry's
   position, and makes the old ID that actor's new spare. It neither allocates
   nor changes the live count, so full-capacity replacement keeps working.
-- Deletion acquires the pool lock **before** unlinking, then pushes the ID onto
-  the recycled chain. Its `next` field is reused with an atomic store; any
-  reader following the old link must reject that bucket's changed version.
+- Deletion unlinks the entry, restores the even bucket version, returns its ID
+  with `produce_unsafe`, then decrements the live count. No reader must finish
+  before the entry is recycled. A required block exchange can spin after unlink;
+  readers can already traverse the updated bucket during that exchange.
 - IDs are never dropped, and there is no retirement queue. The v1 compatibility
   methods `reclaim(actor)` and `lost()` both return zero.
 
-`flwb` is consume-only inside this map; recycled IDs are not returned to its
-per-actor caches. Let `B=flwb::data_per_block`, `T=MaxThreads`, `C=Capacity`.
-It allocates `D=round_up(C,B)+B*T` slots. After reserving each actor's spare,
-an idle actor can cache at most `B-1` unused slots. When the allocating actor's
-cache and the recycled chain are empty and `L<C` slots are live/reserved for
-insertion, at least `D-L-T-(T-1)*(B-1) >= B` slots remain in the global block
-ring. Thus `consume_unsafe` has a full block available. Only the pool-lock owner
-consumes blocks, so its internal ring operations do not wait for another map
-actor. Do not access or mutate the embedded allocator independently.
+Let `T=MaxThreads`, `C=Capacity`, and let `B` be the block size selected by
+upstream `flwb_t<Entry,T,C,BlockDivisor>`. The map needs at least
+`M=C+T+2*B*(T-1)` slots to cover live entries, replacement spares, and idle caches.
+It chooses `Q=max(1,ceil(M/(B*T))-1)` and instantiates the unmodified four-argument
+allocator as `flwb_t<Entry,T,Q*B*T,Q>`. This keeps the block size exactly `B`
+while providing `D=(Q+1)*B*T >= M` slots. Both properties are checked at compile
+time. Rounding storage to groups of `T` blocks can add unused slots.
+
+An idle actor can hold at most `2*B` free IDs. When an insertion has reserved
+capacity but has not consumed an ID and its actor has exhausted both local
+blocks, at most `C-1+T` IDs are allocated for other entries and spares. Thus
+`D-(C-1+T)-2*B*(T-1) >= 1` IDs remain outside other caches. Since the ring
+exchanges only full blocks, at least one full block is available or in transit.
+For `p` simultaneous consuming actors, the same bound leaves at least
+`2*B*(p-1)+p` IDs outside other caches, enough for `p` full blocks after rounding.
+The extra empty block descriptors upstream allocates also let producers return
+blocks without exhausting descriptors. Exchanges still depend on other writers
+completing their ring operations. Do not access or mutate the embedded allocator
+independently.
 
 ## Shared-memory lifecycle
 
 Read-only participants may use `PROT_READ` mappings; only writers need
 read/write mappings. Different mapping base addresses are supported by the
-vendored offset-cache `flwb.h`. The creator initializes once before publishing readiness; attachers
-never construct or reinitialize the object. The backend owns segment lifetime,
+map's writer-cache rebasing, with the original upstream `flwb.h`. The creator
+initializes once before publishing readiness; attachers never construct or
+reinitialize the object. The backend owns segment lifetime,
 layout/build fingerprint validation, and process-death recovery. Lock ownership
 is not recoverable by resetting a lock after a timeout.
 
-Layout version 3 adds bucket versions and is incompatible with v1/v2; recreate
-old shared segments. The initialization header is a readiness/version check,
-not a complete type/build
-fingerprint. Supported targets must have native lock-free 8/32/64-bit atomics.
+Format/protocol version 6 uses the original upstream allocator, changes storage
+sizing, and adds per-actor cache-base metadata. Rebuild all participants and
+recreate older shared segments. Version 5 introduced per-bucket writer locks
+and removed the global pool lock and recycled chain. Version 4 introduced
+size-aware atomic copies; version 3 added bucket versions. The initialization
+header is a readiness/version check, not a complete type/build fingerprint.
+Supported targets must have native
+lock-free 8/32/64-bit atomics.
 
 ## Verification
 
-`make -C tests test` uses Clang by default; `make -C tests test CXX=g++` is supported.
+`make -C tests test` uses Clang by default. The GCC example pins upstream's
+`std::hardware_destructive_interference_size` to the tested 64-byte alignment,
+which also resolves GCC's `-Winterference-size` diagnostic under `-Werror`.
+All participants in a shared map must agree on this alignment and layout.
 Use a separate `BUILD` directory when changing compiler or sanitizer flags:
 
 ```sh
-make -C tests test CXX=g++ BUILD=build-gcc
+make -C tests test CXX=g++ BUILD=build-gcc CXXFLAGS='--param destructive-interference-size=64'
 make -C tests test BUILD=build-asan CXXFLAGS='-g -fsanitize=address,undefined'
 make -C tests test BUILD=build-tsan CXXFLAGS='-g -fsanitize=thread'
 ```
@@ -189,7 +255,24 @@ make -C tests test BUILD=build-tsan CXXFLAGS='-g -fsanitize=thread'
 The tests cover allocator behavior, CRUD/flag/error semantics, bytewise and
 backend key types, exact capacity with idle actors, repeated full-map
 replacement, forced contention, collision-chain mutation, reentrant iteration,
-concurrent copied-value integrity, cross-bucket spare reuse, read-only traversal
-while writer locks are held, capacity races, and independently mapped
-processes doing insert/replace/delete/reuse. Shared-mapping tests use temporary
-files under `/tmp/opencode` (create that directory before running elsewhere).
+concurrent copied-value integrity, in-place 8/16/32/64-bit atomic updates during
+copy lookup and iteration, padding preservation, underaligned/array copies,
+cross-bucket spare reuse, read-only traversal while writer locks are held,
+independent bucket writers, concurrent full-capacity allocation/recycling,
+cache rebasing with the previous mapping inaccessible, capacity races, and
+independently mapped processes doing insert/replace/delete/reuse. Shared-mapping
+tests use temporary files under `/tmp/opencode` (create that directory before
+running elsewhere).
+
+## Writer benchmarks
+
+`make -C tests bench` builds and runs an opt-in benchmark. It pins workers to
+the first available CPUs and reports aggregate operations per second and
+contention retries at 1, 4, and 8 writers (skipping unavailable CPU counts).
+Upstream allocator spins are internal and are not counted as retries.
+Map workloads use 12-byte keys and 24-byte values, with replacement-only and
+erase/insert traffic. Allocator workloads compare unmodified upstream `flwb`
+with a tagged CAS free stack, both for individual allocate/return pairs and
+1024-ID bursts that force
+`flwb` block exchanges. Run binaries sequentially on the same machine when
+comparing versions; timings are workload- and topology-dependent.

@@ -83,12 +83,8 @@ static void collisions_and_contention(){
     CHECK(!m.lookup(k));
   }
   CHECK(m.insert(0, 1, 10) == M::Result::ok);
-  CHECK(M::try_lock(m.pool_lock));
-  CHECK(m.insert(0, 2, 20) == M::Result::contention);
-  CHECK(m.erase(0, 1) == M::Result::contention);
   CHECK(m.replace(0, 1, 11) == M::Result::ok);
   CHECK(m.size() == 1);
-  M::unlock(m.pool_lock);
   CHECK(m.insert(0, 2, 20) == M::Result::ok);
   CHECK(*m.lookup(1) == 11);
 
@@ -195,6 +191,7 @@ static void bytewise_keys(){
 int main(){
   capacity_test<1, 1, 4>();
   capacity_test<4, 1, 4>();
+  capacity_test<4, 2, 1>();
   capacity_test<1, 8, 4>();
   capacity_test<17, 4, 4>();
   capacity_test<65, 8, 1>();
