@@ -1,0 +1,165 @@
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <cstdlib>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include "flat_hash_map.h"
+
+static int failures = 0;
+#define CHECK(c) do{ if(!(c)){ std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } }while(0)
+
+using Map = flat_hash_map<int, int, 256, 16, 4096, 4>;
+alignas(Map) static unsigned char backing[sizeof(Map)];
+
+struct Point{
+  int x;
+  int y;
+};
+struct Rec{
+  Point p;
+  int tag;
+  int vals[3];
+};
+using Map2 = flat_hash_map<Rec, int, 128, 8, 1024, 4>;
+alignas(Map2) static unsigned char backing2[sizeof(Map2)];
+
+using MapArr = flat_hash_map<int[4], int, 128, 8, 1024, 4>;
+alignas(MapArr) static unsigned char backing3[sizeof(MapArr)];
+
+using MapSmall = flat_hash_map<int, int, 64, 8, 512, 2>;
+
+int main(){
+  Map* m = new (backing) Map();
+  m->init_creator(12345);
+  CHECK(m->is_initialized());
+  CHECK(m->size() == 0);
+
+  for(int i = 1; i <= 1000; ++i){
+    CHECK(m->insert(0, i, i * 10) == Map::Result::ok);
+  }
+  CHECK(m->size() == 1000);
+  for(int i = 1; i <= 1000; ++i){
+    int* v = m->lookup(i);
+    CHECK(v && *v == i * 10);
+  }
+  CHECK(m->lookup(0) == nullptr);
+  CHECK(m->lookup(1001) == nullptr);
+
+  CHECK(m->insert(0, 42, 1) == Map::Result::exists);
+  CHECK(*m->lookup(42) == 420);
+
+  CHECK(m->replace(0, 42, 4242) == Map::Result::ok);
+  CHECK(*m->lookup(42) == 4242);
+  CHECK(m->replace(0, 424242, 1) == Map::Result::absent);
+
+  bool ins = false;
+  CHECK(m->upsert(0, 2001, 7, &ins) == Map::Result::ok && ins);
+  CHECK(*m->lookup(2001) == 7);
+  CHECK(m->upsert(0, 2001, 8, &ins) == Map::Result::ok && !ins);
+  CHECK(*m->lookup(2001) == 8);
+
+  CHECK(m->erase(0, 2001) == Map::Result::ok);
+  CHECK(m->lookup(2001) == nullptr);
+  CHECK(m->erase(0, 2001) == Map::Result::absent);
+  CHECK(m->size() == 1000);
+
+  uint64_t cnt = 0;
+  long long sum = 0;
+  m->iterate([&](const int& k, int& v){ ++cnt; sum += k; sum += v; });
+  CHECK(cnt == 1000);
+  CHECK(sum == 500500LL + 5005000LL - 420LL + 4242LL);
+
+  // invalid actor index must fail bounded, never crash
+  CHECK(m->insert(99, 5, 5) == Map::Result::invalid);
+  CHECK(m->erase(99, 5) == Map::Result::invalid);
+  CHECK(m->replace(99, 5, 5) == Map::Result::invalid);
+  bool dummy = false;
+  CHECK(m->upsert(99, 5, 5, &dummy) == Map::Result::invalid);
+  CHECK(m->reclaim(99) == 0);
+
+  // struct keys: nested aggregates + fixed arrays
+  Map2* m2 = new (backing2) Map2();
+  m2->init_creator(999);
+  Rec r1{{1, 2}, 3, {4, 5, 6}};
+  Rec r2{{1, 2}, 3, {4, 5, 7}};
+  CHECK(m2->insert(0, r1, 111) == Map2::Result::ok);
+  CHECK(m2->insert(0, r1, 222) == Map2::Result::exists);
+  CHECK(m2->insert(0, r2, 333) == Map2::Result::ok);
+  CHECK(*m2->lookup(r1) == 111);
+  CHECK(*m2->lookup(r2) == 333);
+
+  MapArr* m3 = new (backing3) MapArr();
+  m3->init_creator(555);
+  int k1[4] = {1, 2, 3, 4};
+  int k2[4] = {1, 2, 3, 5};
+  CHECK(m3->insert(0, k1, 10) == MapArr::Result::ok);
+  CHECK(m3->insert(0, k2, 20) == MapArr::Result::ok);
+  CHECK(*m3->lookup(k1) == 10);
+  CHECK(*m3->lookup(k2) == 20);
+
+  // fill to bounded full, then recycle via erase + insert
+  size_t bytes = sizeof(MapSmall);
+  alignas(MapSmall) static unsigned char small_backing[sizeof(MapSmall)];
+  MapSmall* ms = new (small_backing) MapSmall();
+  ms->init_creator(1);
+  uintptr_t live = 0;
+  MapSmall::Result r = MapSmall::Result::ok;
+  for(uintptr_t i = 0; i < MapSmall::slot_capacity() + 1000; ++i){
+    r = ms->insert(0, (int)(1000000 + i), (int)i);
+    if(r == MapSmall::Result::ok){
+      ++live;
+    }else{
+      break;
+    }
+  }
+  CHECK(r == MapSmall::Result::full);
+  CHECK(live == MapSmall::max_entries);
+  std::printf("small: live=%llu cap=%llu\n", (unsigned long long)live, (unsigned long long)MapSmall::slot_capacity());
+  for(uintptr_t i = 0; i < 100; ++i){
+    CHECK(ms->erase(0, (int)(1000000 + i)) == MapSmall::Result::ok);
+  }
+  for(uintptr_t i = 0; i < 100; ++i){
+    CHECK(ms->insert(0, (int)(2000000 + i), (int)i) == MapSmall::Result::ok);
+  }
+  CHECK(ms->size() == live);
+  CHECK(ms->lost() == 0);
+  CHECK(m->lost() == 0);
+
+  // two mappings of one segment at different addresses (cross-mapping check)
+  char path[] = "/tmp/opencode/fhm_views_XXXXXX";
+  int fd = mkstemp(path);
+  CHECK(fd >= 0);
+  CHECK(ftruncate(fd, (off_t)bytes) == 0);
+  void* v1 = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  void* v2 = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  CHECK(v1 != MAP_FAILED && v2 != MAP_FAILED && v1 != v2);
+  std::printf("views: %p vs %p\n", v1, v2);
+  MapSmall* a = (MapSmall*)v1;
+  MapSmall* b = (MapSmall*)v2;
+  a->init_creator(4242);
+  CHECK(b->is_initialized());
+  CHECK(a->insert(0, 11, 110) == MapSmall::Result::ok);
+  int* pv = b->lookup(11);
+  CHECK(pv && *pv == 110);
+  CHECK(b->insert(1, 12, 120) == MapSmall::Result::ok);
+  pv = a->lookup(12);
+  CHECK(pv && *pv == 120);
+  CHECK(b->replace(1, 11, 111) == MapSmall::Result::ok);
+  pv = a->lookup(11);
+  CHECK(pv && *pv == 111);
+  CHECK(a->erase(0, 12) == MapSmall::Result::ok);
+  CHECK(b->lookup(12) == nullptr);
+  munmap(v1, bytes);
+  munmap(v2, bytes);
+  close(fd);
+  unlink(path);
+
+  if(failures == 0){
+    std::printf("BASIC PASS\n");
+    return 0;
+  }
+  std::printf("BASIC %d FAILURES\n", failures);
+  return 1;
+}
