@@ -34,6 +34,7 @@ struct flat_hash_map{
   static_assert(Capacity > 0);
   static_assert(MaxThreads > 0);
   static_assert(BlockDivisor > 0);
+  static_assert(__atomic_always_lock_free(sizeof(unsigned char), nullptr));
   static_assert(__atomic_always_lock_free(sizeof(uint32_t), nullptr));
   static_assert(__atomic_always_lock_free(sizeof(uint64_t), nullptr));
 
@@ -60,11 +61,12 @@ struct flat_hash_map{
   static_assert(storage_t::data_amount < (uintptr_t)EMPTY);
 
   static constexpr uint64_t Magic = 0x464C42574D4150ULL;
-  static constexpr uint64_t Version = 2;
+  static constexpr uint64_t Version = 3;
 
   storage_t flwb;
   uint32_t bucket_heads[BucketCount];
-  mutable uint32_t writer_locks[LockCount];
+  uint64_t bucket_versions[BucketCount];
+  uint32_t writer_locks[LockCount];
   alignas(storage_t::cache_line) uint32_t pool_lock;
   uint32_t recycled_head;
   struct alignas(storage_t::cache_line) Spare{
@@ -111,16 +113,12 @@ struct flat_hash_map{
   static void unlock(uint32_t& word) noexcept{
     __atomic_store_n(&word, 0, __ATOMIC_RELEASE);
   }
-  static void lock(uint32_t& word) noexcept{
-    while(!try_lock(word)){
-      while(__atomic_load_n(&word, __ATOMIC_RELAXED)){
+  static void spin_pause() noexcept{
 #if defined(__i386__) || defined(__x86_64__)
-        __builtin_ia32_pause();
+    __builtin_ia32_pause();
 #elif defined(__aarch64__)
-        __asm__ volatile("yield");
+    __asm__ volatile("yield");
 #endif
-      }
-    }
   }
   struct LockGuard{
     uint32_t& word;
@@ -129,6 +127,73 @@ struct flat_hash_map{
     LockGuard(const LockGuard&) = delete;
     LockGuard& operator=(const LockGuard&) = delete;
   };
+
+  struct VersionGuard{
+    uint64_t& word;
+    uint64_t before;
+    explicit VersionGuard(uint64_t& w) noexcept : word(w), before(__atomic_load_n(&w, __ATOMIC_RELAXED)){
+      __atomic_store_n(&word, before + 1, __ATOMIC_RELEASE);
+    }
+    ~VersionGuard(){ __atomic_store_n(&word, before + 2, __ATOMIC_RELEASE); }
+    VersionGuard(const VersionGuard&) = delete;
+    VersionGuard& operator=(const VersionGuard&) = delete;
+  };
+
+  uint64_t read_begin(uint32_t b) const noexcept{
+    for(;;){
+      uint64_t v = __atomic_load_n(&bucket_versions[b], __ATOMIC_ACQUIRE);
+      if(!(v & 1)){
+        return v;
+      }
+      spin_pause();
+    }
+  }
+  bool read_valid(uint32_t b, uint64_t v) const noexcept{
+    return __atomic_load_n(&bucket_versions[b], __ATOMIC_ACQUIRE) == v;
+  }
+
+  template <typename T>
+  static void load_shared(T& dst, const T& src) noexcept{
+    auto* d = reinterpret_cast<unsigned char*>(&dst);
+    const auto* s = reinterpret_cast<const unsigned char*>(&src);
+    for(size_t i = 0; i < sizeof(T); ++i){
+      d[i] = __atomic_load_n(&s[i], __ATOMIC_ACQUIRE);
+    }
+  }
+  template <typename T>
+  static void store_shared(T& dst, const T& src) noexcept{
+    auto* d = reinterpret_cast<unsigned char*>(&dst);
+    const auto* s = reinterpret_cast<const unsigned char*>(&src);
+    for(size_t i = 0; i < sizeof(T); ++i){
+      __atomic_store_n(&d[i], s[i], __ATOMIC_RELEASE);
+    }
+  }
+  static bool shared_key_equal(const K& shared, const K& key) noexcept{
+    const auto* s = reinterpret_cast<const unsigned char*>(&shared);
+    const auto* k = reinterpret_cast<const unsigned char*>(&key);
+    for(size_t i = 0; i < sizeof(K); ++i){
+      if(__atomic_load_n(&s[i], __ATOMIC_ACQUIRE) != k[i]){
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // A failed/changed walk is retried, never reported as a missing key.
+  bool find_read(uint32_t b, uint64_t h, const K& key, uint64_t v, uint32_t& id) const noexcept{
+    id = __atomic_load_n(&bucket_heads[b], __ATOMIC_ACQUIRE);
+    for(uintptr_t steps = 0; id != EMPTY && steps < Capacity; ++steps){
+      if(!read_valid(b, v)){
+        return false;
+      }
+      const Entry& e = flwb.datas[id];
+      if(__atomic_load_n(&e.cached_hash, __ATOMIC_ACQUIRE) == h && shared_key_equal(e.key, key)){
+        return true;
+      }
+      id = __atomic_load_n(&e.next, __ATOMIC_ACQUIRE);
+    }
+    return id == EMPTY;
+  }
 
   uint32_t find_locked(uint32_t b, uint64_t h, const K& key, uint32_t* prev_out = nullptr) const noexcept{
     uint32_t prev = EMPTY;
@@ -157,27 +222,40 @@ struct flat_hash_map{
   const V* lookup(const K& key) const noexcept{
     uint64_t h = hash_for(key);
     uint32_t b = bucket_of(h);
-    auto& word = writer_locks[b % LockCount];
-    lock(word);
-    LockGuard guard(word);
-    uint32_t id = find_locked(b, h, key);
-    if(id == EMPTY){
-      return nullptr;
+    for(;;){
+      uint64_t v = read_begin(b);
+      uint32_t id;
+      if(!find_read(b, h, key, v, id) || !read_valid(b, v)){
+        continue;
+      }
+      if(id == EMPTY){
+        return nullptr;
+      }
+      return &flwb.datas[id].value;
     }
-    return &flwb.datas[id].value;
   }
   Result lookup_copy(const K& key, V& out) const noexcept{
     uint64_t h = hash_for(key);
     uint32_t b = bucket_of(h);
-    auto& word = writer_locks[b % LockCount];
-    lock(word);
-    LockGuard guard(word);
-    uint32_t id = find_locked(b, h, key);
-    if(id == EMPTY){
-      return Result::absent;
+    for(;;){
+      uint64_t v = read_begin(b);
+      uint32_t id;
+      if(!find_read(b, h, key, v, id)){
+        continue;
+      }
+      V snapshot;
+      if(id != EMPTY){
+        load_shared(snapshot, flwb.datas[id].value);
+      }
+      if(!read_valid(b, v)){
+        continue;
+      }
+      if(id == EMPTY){
+        return Result::absent;
+      }
+      copy_slot(out, snapshot);
+      return Result::ok;
     }
-    copy_slot(out, flwb.datas[id].value);
-    return Result::ok;
   }
 
   Result insert(uintptr_t ti, const K& key, const V& value) noexcept{
@@ -222,7 +300,7 @@ struct flat_hash_map{
       }
       if(recycled_head != EMPTY){
         nid = recycled_head;
-        recycled_head = flwb.datas[nid].next;
+        recycled_head = __atomic_load_n(&flwb.datas[nid].next, __ATOMIC_ACQUIRE);
       }else{
         // Pool lock + reserved capacity guarantee an available flwb block.
         nid = flwb.consume_unsafe(ti);
@@ -232,19 +310,20 @@ struct flat_hash_map{
       nid = spares[ti].id;
     }
 
+    VersionGuard version_guard(bucket_versions[b]);
     Entry& ne = flwb.datas[nid];
-    ne.cached_hash = h;
-    copy_slot(ne.key, key);
-    copy_slot(ne.value, value);
+    __atomic_store_n(&ne.cached_hash, h, __ATOMIC_RELEASE);
+    store_shared(ne.key, key);
+    store_shared(ne.value, value);
     if(id == EMPTY){
-      ne.next = bucket_heads[b];
-      bucket_heads[b] = nid;
+      __atomic_store_n(&ne.next, bucket_heads[b], __ATOMIC_RELEASE);
+      __atomic_store_n(&bucket_heads[b], nid, __ATOMIC_RELEASE);
     }else{
-      ne.next = flwb.datas[id].next;
+      __atomic_store_n(&ne.next, flwb.datas[id].next, __ATOMIC_RELEASE);
       if(prev == EMPTY){
-        bucket_heads[b] = nid;
+        __atomic_store_n(&bucket_heads[b], nid, __ATOMIC_RELEASE);
       }else{
-        flwb.datas[prev].next = nid;
+        __atomic_store_n(&flwb.datas[prev].next, nid, __ATOMIC_RELEASE);
       }
       spares[ti].id = id;
     }
@@ -274,15 +353,39 @@ struct flat_hash_map{
       return Result::contention;
     }
     LockGuard pool_guard(pool_lock);
+    VersionGuard version_guard(bucket_versions[b]);
     if(prev == EMPTY){
-      bucket_heads[b] = flwb.datas[id].next;
+      __atomic_store_n(&bucket_heads[b], flwb.datas[id].next, __ATOMIC_RELEASE);
     }else{
-      flwb.datas[prev].next = flwb.datas[id].next;
+      __atomic_store_n(&flwb.datas[prev].next, flwb.datas[id].next, __ATOMIC_RELEASE);
     }
-    flwb.datas[id].next = recycled_head;
+    __atomic_store_n(&flwb.datas[id].next, recycled_head, __ATOMIC_RELEASE);
     recycled_head = id;
     __atomic_fetch_sub(&live_count, 1, __ATOMIC_RELAXED);
     return Result::ok;
+  }
+
+  bool next_copy(uint32_t b, const K* previous, K& key, V& value) const noexcept{
+    for(;;){
+      uint64_t v = read_begin(b);
+      uint32_t id = __atomic_load_n(&bucket_heads[b], __ATOMIC_ACQUIRE);
+      if(previous){
+        uint32_t p;
+        if(!find_read(b, hash_for(*previous), *previous, v, p)){
+          continue;
+        }
+        if(p != EMPTY){
+          id = __atomic_load_n(&flwb.datas[p].next, __ATOMIC_ACQUIRE);
+        }
+      }
+      if(id != EMPTY){
+        load_shared(key, flwb.datas[id].key);
+        load_shared(value, flwb.datas[id].value);
+      }
+      if(read_valid(b, v)){
+        return id != EMPTY;
+      }
+    }
   }
 
   template <typename Fn>
@@ -290,29 +393,15 @@ struct flat_hash_map{
     uintptr_t budget = Capacity;
     for(uint32_t b = 0; b < BucketCount && budget; ++b){
       K previous;
-      bool has_previous = false;
+      const K* previous_ptr = nullptr;
       while(budget){
         K key;
         V value;
-        {
-          auto& word = writer_locks[b % LockCount];
-          lock(word);
-          LockGuard guard(word);
-          uint32_t id = bucket_heads[b];
-          if(has_previous){
-            uint32_t p = find_locked(b, hash_for(previous), previous);
-            if(p != EMPTY){
-              id = flwb.datas[p].next;
-            }
-          }
-          if(id == EMPTY){
-            break;
-          }
-          copy_slot(key, flwb.datas[id].key);
-          copy_slot(value, flwb.datas[id].value);
+        if(!next_copy(b, previous_ptr, key, value)){
+          break;
         }
         copy_slot(previous, key);
-        has_previous = true;
+        previous_ptr = &previous;
         --budget;
         fn(static_cast<const K&>(key), value);
       }
@@ -345,6 +434,7 @@ struct flat_hash_map{
     new (&flwb) storage_t();
     for(uintptr_t i = 0; i < BucketCount; ++i){
       bucket_heads[i] = EMPTY;
+      bucket_versions[i] = 0;
     }
     for(uintptr_t i = 0; i < LockCount; ++i){
       writer_locks[i] = 0;

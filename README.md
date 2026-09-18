@@ -33,9 +33,10 @@ map->iterate([](const MyKey& k, MyVal& copied_value) {});
   flags match `BPF_ANY=0`, `BPF_NOEXIST=1`, `BPF_EXIST=2`. Other flags are invalid.
 - `erase(actor, key)`: delete or report absent.
 - `lookup(key)`: return a value pointer; const overload returns `const V*`.
-- `lookup_copy(key, out)`: copy under the bucket lock, leaving `out` untouched
-  when absent.
-- `iterate(callback)`: bounded, weakly consistent enumeration of **copies**.
+- `lookup_copy(key, out)`: version-validated copy, leaving `out` untouched when
+  absent.
+- `iterate(callback)`: weakly consistent enumeration of **copies**, with at
+  most `Capacity` callbacks.
 - `size()`: exact when quiescent; concurrent insertion reservations may be
   counted before publication. `max_entries` is the live-entry limit;
   `slot_capacity()` includes allocator overhead and replacement reserves.
@@ -70,10 +71,32 @@ Keys stored in the map are immutable while published.
 
 ## Synchronization and pointer lifetime
 
-Lookups acquire the bucket group's lock for the search. They wait for an
-ongoing mutation rather than returning a false miss. This is **not a lock-free
-lookup implementation**. All chain links and key reads are protected against
-concurrent unlinking/reuse; the lock is released before returning a pointer.
+`lookup`, `lookup_copy`, and iteration acquire **no locks** and perform **no
+writes to shared memory**. They optimistically traverse atomic bucket heads,
+hashes, key bytes, and links, accepting a result only when the bucket's 64-bit
+version is the same even number before and after the read. A changed version
+or a walk exceeding the maximum live chain length causes a retry, never a
+false miss. Only writers acquire the bucket-group and pool locks.
+
+Writers set the bucket version odd before changing any published state, then
+even after finishing. Readers can retry indefinitely under continuous writes
+or wait for a paused writer's odd version; this is lockless optimistic reading,
+not a wait-free or formal lock-free progress guarantee. Merely holding a writer
+lock without starting publication does not stop readers. As with any finite
+sequence counter, a read must not span a complete wrap (2^63 bucket mutations).
+
+Every shared metadata write uses release ordering, and optimistic metadata
+reads use acquire ordering. Key/value copies use bytewise atomic stores and
+loads, including when reinitializing a reused slot. If a reader observes any
+newly written byte or link, the preceding odd-version store happens before its
+final version check, which rejects the old snapshot. Reading the completed
+even version first makes preceding publication visible. This also covers
+cross-bucket reuse: the previous unlink precedes reuse through the pool lock
+or the actor's exclusive ownership of its spare. No pointer/entry reclamation
+domain is needed for traversal because the entry array is never freed while
+the map is attached. Plain `memcpy` is used only for local/caller-owned copies; version
+validation alone would not make concurrent plain shared-memory copies valid
+C++ accesses. See [the bytewise atomic-copy rationale](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2020/p1478r5.html).
 
 Returned pointers retain an allocated address, but their contents may change
 after replacement, deletion, and reuse. There is **no read-section or grace-
@@ -81,14 +104,18 @@ period guarantee**. Unsynchronized access through an old pointer can race with
 slot initialization and can observe another key's value. This is the accepted
 `flwb` value-memory contract, not a promise of a race-free C++ value snapshot.
 
-`lookup_copy` protects copying against map insert/replace/delete operations.
-It does not synchronize in-place writes through previously returned pointers:
-the caller owns field atomics/locking and any multi-field snapshot protocol.
+`lookup_copy` validates its copied value against map insert/replace/delete
+operations. It does not synchronize in-place writes through previously returned
+pointers: those bypass the bucket version. The caller owns field atomics/locking
+and any multi-field snapshot protocol. In particular, wider field atomics are
+not a portable substitute for synchronization with bytewise value copies;
+coordinate such writes with copying or use a caller-owned field-wise snapshot.
 
-Iteration copies a key/value pair under its bucket lock, then releases the
-lock before calling the callback. The callback may reenter the map or throw;
-changes to its value copy do not update the map. Copies/references must not
-escape the callback. Each next step searches for the previous key; if it was
+Iteration validates a copied key/value pair before calling the callback,
+without acquiring a lock. The callback may reenter the map or throw;
+changes to its value copy do not update the map. References/pointers to the
+arguments must not escape the callback; copying the arguments into caller-owned
+storage is allowed. Each next step searches for the previous key; if it was
 deleted, traversal restarts that bucket. Under mutation, entries may be missed
 or repeated. There are at most `Capacity` callbacks; a quiescent traversal
 visits every live entry once. Long collision chains can make iteration
@@ -98,7 +125,8 @@ quadratic, so size the bucket array for the workload.
 
 ```text
 bucket_heads[BucketCount] -> Entry IDs
-writer_locks[LockCount]   shared by groups of buckets
+bucket_versions[BucketCount] even = stable, odd = publication in progress
+writer_locks[LockCount]   writer-only, shared by groups of buckets
 flwb<Entry>              preallocated entries + initial free-slot allocator
 spares[MaxThreads]       one reserved replacement Entry ID per actor
 pool_lock, recycled_head deleted entries available for reinsertion
@@ -118,8 +146,8 @@ after the previous owner has finished all operations.
   position, and makes the old ID that actor's new spare. It neither allocates
   nor changes the live count, so full-capacity replacement keeps working.
 - Deletion acquires the pool lock **before** unlinking, then pushes the ID onto
-  the recycled chain. Its `next` field can now be reused because no metadata
-  reader can retain it past the bucket lock.
+  the recycled chain. Its `next` field is reused with an atomic store; any
+  reader following the old link must reject that bucket's changed version.
 - IDs are never dropped, and there is no retirement queue. The v1 compatibility
   methods `reclaim(actor)` and `lost()` both return zero.
 
@@ -135,16 +163,17 @@ actor. Do not access or mutate the embedded allocator independently.
 
 ## Shared-memory lifecycle
 
-All participants need read/write mappings, even for lookup (locks are shared).
-Different mapping base addresses are supported by the vendored offset-cache
-`flwb.h`. The creator initializes once before publishing readiness; attachers
+Read-only participants may use `PROT_READ` mappings; only writers need
+read/write mappings. Different mapping base addresses are supported by the
+vendored offset-cache `flwb.h`. The creator initializes once before publishing readiness; attachers
 never construct or reinitialize the object. The backend owns segment lifetime,
 layout/build fingerprint validation, and process-death recovery. Lock ownership
 is not recoverable by resetting a lock after a timeout.
 
-Layout version 2 is incompatible with v1; recreate old shared segments. The
-initialization header is a readiness/version check, not a complete type/build
-fingerprint. Supported targets must have native lock-free 32/64-bit atomics.
+Layout version 3 adds bucket versions and is incompatible with v1/v2; recreate
+old shared segments. The initialization header is a readiness/version check,
+not a complete type/build
+fingerprint. Supported targets must have native lock-free 8/32/64-bit atomics.
 
 ## Verification
 
@@ -160,6 +189,7 @@ make -C tests test BUILD=build-tsan CXXFLAGS='-g -fsanitize=thread'
 The tests cover allocator behavior, CRUD/flag/error semantics, bytewise and
 backend key types, exact capacity with idle actors, repeated full-map
 replacement, forced contention, collision-chain mutation, reentrant iteration,
-concurrent copied-value integrity, capacity races, and independently mapped
+concurrent copied-value integrity, cross-bucket spare reuse, read-only traversal
+while writer locks are held, capacity races, and independently mapped
 processes doing insert/replace/delete/reuse. Shared-mapping tests use temporary
 files under `/tmp/opencode` (create that directory before running elsewhere).

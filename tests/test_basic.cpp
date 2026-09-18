@@ -151,6 +151,32 @@ int main(){
   CHECK(pv && *pv == 111);
   CHECK(a->erase(0, 12) == MapSmall::Result::ok);
   CHECK(b->lookup(12) == nullptr);
+
+  // Readers must not write shared memory or acquire any writer/pool lock.
+  void* v3 = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
+  CHECK(v3 != MAP_FAILED);
+  const MapSmall* readonly = (const MapSmall*)v3;
+  CHECK(readonly->is_initialized());
+  for(auto& word : a->writer_locks){
+    CHECK(MapSmall::try_lock(word));
+  }
+  CHECK(MapSmall::try_lock(a->pool_lock));
+  CHECK(readonly->lookup(11) && *readonly->lookup(11) == 111);
+  CHECK(readonly->lookup(12) == nullptr);
+  int copied = -1;
+  CHECK(readonly->lookup_copy(12, copied) == MapSmall::Result::absent && copied == -1);
+  CHECK(readonly->lookup_copy(11, copied) == MapSmall::Result::ok && copied == 111);
+  unsigned readonly_count = 0;
+  readonly->iterate([&](const int& k, int& v){
+    CHECK(k == 11 && v == 111);
+    ++readonly_count;
+  });
+  CHECK(readonly_count == 1);
+  MapSmall::unlock(a->pool_lock);
+  for(auto& word : a->writer_locks){
+    MapSmall::unlock(word);
+  }
+  munmap(v3, bytes);
   munmap(v1, bytes);
   munmap(v2, bytes);
   close(fd);

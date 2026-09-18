@@ -43,11 +43,21 @@ static void churn(){
         std::this_thread::yield();
       }
       do{
+        CHECK(m.lookup(0) != nullptr);
+        CHECK(m.lookup(63) != nullptr);
+        CHECK(m.lookup(1000000) == nullptr);
         for(uint64_t k : {UINT64_C(0), UINT64_C(63)}){
           Value v;
           CHECK(m.lookup_copy(k, v) == M::Result::ok);
           CHECK(v.key == k && v.inverse == ~v.sequence);
           ++reads;
+        }
+        Value maybe{UINT64_MAX, UINT64_MAX, 0};
+        auto r = m.lookup_copy(1, maybe);
+        if(r == M::Result::absent){
+          CHECK(maybe.key == UINT64_MAX && maybe.sequence == UINT64_MAX && maybe.inverse == 0);
+        }else{
+          CHECK(r == M::Result::ok && maybe.key == 1 && maybe.inverse == ~maybe.sequence);
         }
         m.iterate([](const uint64_t& k, Value& v){
           CHECK(k == v.key && v.inverse == ~v.sequence);
@@ -64,7 +74,9 @@ static void churn(){
       uint64_t key = ti;
       for(uint64_t seq = 1; seq <= 10000; ++seq){
         if(ti == 0){
-          CHECK(retry<M>([&]{ return m.replace(ti, 0, {0, seq, ~seq}); }) == M::Result::ok);
+          // Carry the same actor's spare between two permanently present keys.
+          key = (seq % 2) * 63;
+          CHECK(retry<M>([&]{ return m.replace(ti, key, {key, seq, ~seq}); }) == M::Result::ok);
         }else{
           CHECK(retry<M>([&]{ return m.erase(ti, key); }) == M::Result::ok);
           key = ti + (seq % 2) * M::max_entries;
