@@ -9,7 +9,7 @@ static std::atomic<int> failures{0};
 
 static constexpr uintptr_t TN = 8;
 static constexpr int PER = 5000;
-using Map = flat_hash_map<int, int, 2048, 64, 60000, TN>;
+using Map = flat_hash_map<int, int, 2048, 60000, TN>;
 alignas(Map) static unsigned char backing[sizeof(Map)];
 static Map* m;
 
@@ -163,7 +163,6 @@ int main(){
   exp_v += *rv;
   CHECK(ksum == exp_k);
   CHECK(vsum == exp_v);
-  CHECK(m->lost() == 0);
   CHECK(full_count.load() == 0);
   std::printf("contentions=%llu fulls=%llu\n",
     (unsigned long long)contention_count.load(), (unsigned long long)full_count.load());

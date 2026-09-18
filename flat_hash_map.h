@@ -14,7 +14,6 @@ template<
   typename K,
   typename V,
   uintptr_t BucketCount,
-  uintptr_t LockCount,
   uintptr_t Capacity,
   uintptr_t MaxThreads,
   uintptr_t BlockDivisor = 4
@@ -25,7 +24,6 @@ struct flat_hash_map{
   static_assert(std::is_trivially_copyable_v<K>);
   static_assert(std::is_trivially_copyable_v<V>);
   static_assert(BucketCount > 0 && BucketCount <= UINT32_MAX);
-  static_assert(LockCount > 0 && LockCount <= BucketCount);
   static_assert(Capacity > 0);
   static_assert(MaxThreads > 0);
   static_assert(BlockDivisor > 0);
@@ -205,7 +203,7 @@ struct flat_hash_map{
     return id == EMPTY;
   }
 
-  uint32_t find_locked(uint32_t b, uint64_t h, const K& key, uint32_t* prev_out = nullptr) const noexcept{
+  uint32_t find_locked(uint32_t b, uint64_t h, const K& key, uint32_t& prev_out) const noexcept{
     uint32_t prev = EMPTY;
     uint32_t id = bucket_heads[b];
     while(id != EMPTY){
@@ -216,9 +214,7 @@ struct flat_hash_map{
       prev = id;
       id = e.next;
     }
-    if(prev_out){
-      *prev_out = prev;
-    }
+    prev_out = prev;
     return id;
   }
   template <typename T>
@@ -324,7 +320,7 @@ struct flat_hash_map{
     }
     LockGuard guard(word);
     uint32_t prev;
-    uint32_t id = find_locked(b, h, key, &prev);
+    uint32_t id = find_locked(b, h, key, prev);
     if(id != EMPTY && flags == 1){
       return Result::exists;
     }
@@ -376,7 +372,7 @@ struct flat_hash_map{
     }
     LockGuard guard(word);
     uint32_t prev;
-    uint32_t id = find_locked(b, h, key, &prev);
+    uint32_t id = find_locked(b, h, key, prev);
     if(id == EMPTY){
       return Result::absent;
     }
@@ -443,9 +439,6 @@ struct flat_hash_map{
   static constexpr uintptr_t slot_capacity() noexcept{
     return storage_t::data_amount;
   }
-  // Recycling is immediate and lossless.
-  static constexpr uint64_t lost() noexcept{ return 0; }
-  static constexpr uintptr_t reclaim(uintptr_t) noexcept{ return 0; }
 
   static constexpr int error_number(Result r) noexcept{
     switch(r){

@@ -142,7 +142,7 @@ struct Value{
   uint64_t tokens;
   uint32_t limit;
 };
-using Map = flat_hash_map<Key, Value, 8192, 64, 32768, MaxThreads>;
+using Map = flat_hash_map<Key, Value, 8192, 32768, MaxThreads>;
 
 static void map_bench(bool churn, unsigned threads){
   auto map = std::make_unique<Map>();

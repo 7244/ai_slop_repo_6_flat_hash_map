@@ -10,7 +10,7 @@
 static int failures = 0;
 #define CHECK(c) do{ if(!(c)){ std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } }while(0)
 
-using Map = flat_hash_map<int, int, 256, 16, 4096, 4>;
+using Map = flat_hash_map<int, int, 256, 4096, 4>;
 alignas(Map) static unsigned char backing[sizeof(Map)];
 
 struct Point{
@@ -22,13 +22,13 @@ struct Rec{
   int tag;
   int vals[3];
 };
-using Map2 = flat_hash_map<Rec, int, 128, 8, 1024, 4>;
+using Map2 = flat_hash_map<Rec, int, 128, 1024, 4>;
 alignas(Map2) static unsigned char backing2[sizeof(Map2)];
 
-using MapArr = flat_hash_map<int[4], int, 128, 8, 1024, 4>;
+using MapArr = flat_hash_map<int[4], int, 128, 1024, 4>;
 alignas(MapArr) static unsigned char backing3[sizeof(MapArr)];
 
-using MapSmall = flat_hash_map<int, int, 64, 8, 512, 2>;
+using MapSmall = flat_hash_map<int, int, 64, 512, 2>;
 
 int main(){
   Map* m = new (backing) Map();
@@ -77,7 +77,6 @@ int main(){
   CHECK(m->replace(99, 5, 5) == Map::Result::invalid);
   bool dummy = false;
   CHECK(m->upsert(99, 5, 5, &dummy) == Map::Result::invalid);
-  CHECK(m->reclaim(99) == 0);
 
   // struct keys: nested aggregates + fixed arrays
   Map2* m2 = new (backing2) Map2();
@@ -124,8 +123,6 @@ int main(){
     CHECK(ms->insert(0, (int)(2000000 + i), (int)i) == MapSmall::Result::ok);
   }
   CHECK(ms->size() == live);
-  CHECK(ms->lost() == 0);
-  CHECK(m->lost() == 0);
 
   // two mappings of one segment at different addresses (cross-mapping check)
   char path[] = "/tmp/opencode/fhm_views_XXXXXX";

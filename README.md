@@ -25,8 +25,7 @@ make -C tests test
 
 ```cpp
 using Map = flat_hash_map<MyKey, MyVal,
-  /*BucketCount*/ 2048, /*LegacyLockCount*/ 64,
-  /*Capacity*/ 60000, /*MaxThreads*/ 8>;
+  /*BucketCount*/ 2048, /*Capacity*/ 60000, /*MaxThreads*/ 8>;
 
 // One creator, on fresh shared memory, before publishing it to attachers:
 map->init_creator(seed);
@@ -72,8 +71,7 @@ where its callers require a completed operation; it must not treat contention
 as an existing key, a missing key, or exhausted capacity. Invalid actor IDs and
 flags report `invalid` and should not be retried.
 
-Each bucket has its own writer lock. The `LockCount` template argument is kept
-for source compatibility, but no longer groups unrelated buckets under a lock.
+Each bucket has its own writer lock.
 Allocation and recycling call upstream `consume_unsafe` / `produce_unsafe`.
 These usually access only the actor's cache; whole-block exchanges use the
 upstream atomic rings and may spin behind another writer's unfinished exchange.
@@ -197,8 +195,7 @@ access to the old mapping and no reader registration or reader writes.
   with `produce_unsafe`, then decrements the live count. No reader must finish
   before the entry is recycled. A required block exchange can spin after unlink;
   readers can already traverse the updated bucket during that exchange.
-- IDs are never dropped, and there is no retirement queue. The methods
-  `reclaim(actor)` and `lost()` both return zero.
+- IDs are never dropped, and there is no retirement queue.
 
 Let `T=MaxThreads`, `C=Capacity`, and let `B` be the block size selected by
 upstream `flwb_t<Entry,T,C,BlockDivisor>`. The map needs at least

@@ -14,7 +14,7 @@
 static constexpr uintptr_t TN = 4;
 static constexpr int PER = 2000;
 static constexpr int RACE_KEY = 555555555;
-using Map = flat_hash_map<int, int, 1024, 32, 16384, TN>;
+using Map = flat_hash_map<int, int, 1024, 16384, TN>;
 
 struct Aux{
   uint64_t child_hits[TN];
@@ -211,10 +211,6 @@ int main(int argc, char** argv){
         ++failures;
       }
     }
-  }
-  if(m->lost() != 0){
-    std::printf("lost=%llu\n", (unsigned long long)m->lost());
-    ++failures;
   }
   munmap(base, n);
   close(fd);

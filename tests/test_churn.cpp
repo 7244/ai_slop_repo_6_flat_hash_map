@@ -25,9 +25,9 @@ static typename M::Result retry(Fn&& fn){
   return M::Result::contention;
 }
 
-template <uintptr_t Buckets, uintptr_t Locks>
+template <uintptr_t Buckets>
 static void churn(){
-  using M = flat_hash_map<uint64_t, Value, Buckets, Locks, 64, 4>;
+  using M = flat_hash_map<uint64_t, Value, Buckets, 64, 4>;
   M m{};
   m.init_creator(43);
   for(uint64_t k = 0; k < M::max_entries; ++k){
@@ -112,7 +112,7 @@ static void churn(){
 }
 
 static void concurrent_capacity(){
-  using M = flat_hash_map<int, int, 32, 8, 31, 4>;
+  using M = flat_hash_map<int, int, 32, 31, 4>;
   M m{};
   m.init_creator(3);
   std::atomic<bool> start{false};
@@ -151,7 +151,7 @@ static void concurrent_capacity(){
 
 int main(){
   concurrent_capacity();
-  churn<1, 1>();
-  churn<16, 4>();
+  churn<1>();
+  churn<16>();
   std::puts("CHURN PASS");
 }

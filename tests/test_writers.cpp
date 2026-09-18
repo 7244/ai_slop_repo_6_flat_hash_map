@@ -9,7 +9,7 @@
 #define CHECK(c) do{ if(!(c)){ std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); std::abort(); } }while(0)
 
 static void independent_buckets(){
-  using M = flat_hash_map<uint32_t, uint32_t, 16, 1, 64, 2>;
+  using M = flat_hash_map<uint32_t, uint32_t, 16, 64, 2>;
   M m{};
   m.init_creator(31);
   uint32_t a = 0;
@@ -32,7 +32,7 @@ static void independent_buckets(){
 
 template <uintptr_t C, uintptr_t T, uintptr_t D>
 static void concurrent_recycling(){
-  using M = flat_hash_map<uint32_t, uint32_t, 16, 1, C, T, D>;
+  using M = flat_hash_map<uint32_t, uint32_t, 16, C, T, D>;
   M m{};
   m.init_creator(31);
   std::barrier phase(T);
@@ -71,7 +71,7 @@ static void concurrent_recycling(){
 }
 
 static void writer_remapping(){
-  using M = flat_hash_map<uint32_t, uint32_t, 16, 1, 65, 4>;
+  using M = flat_hash_map<uint32_t, uint32_t, 16, 65, 4>;
   char path[] = "/tmp/opencode/fhm_writer_views_XXXXXX";
   int fd = mkstemp(path);
   CHECK(fd >= 0);
@@ -113,7 +113,7 @@ static void writer_remapping(){
 
 template <uintptr_t C, uintptr_t T, uintptr_t D>
 static void idle_caches(){
-  using M = flat_hash_map<uint32_t, uint32_t, 16, 1, C, T, D>;
+  using M = flat_hash_map<uint32_t, uint32_t, 16, C, T, D>;
   M m{};
   m.init_creator(31);
   for(uintptr_t actor = 0; actor < T; ++actor){
