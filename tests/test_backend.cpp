@@ -36,7 +36,7 @@ static_assert(sizeof(RateLimitKey) == 12);
 
 template <uintptr_t C, uintptr_t T, uintptr_t D>
 static void capacity_test(){
-  using M = flat_hash_map<int, int, 8, C, T, D>;
+  using M = flat_hash_map<int, int, C, T, D>;
   M m;
   for(uintptr_t actor = 0; actor < T; ++actor){
     for(int round = 0; round < 8; ++round){
@@ -68,7 +68,7 @@ static void capacity_test(){
 }
 
 static void collisions_and_contention(){
-  using M = flat_hash_map<int, int, 1, 4, 2>;
+  using M = flat_hash_map<int, int, 4, 2, 4, 1>;
   M m{};
   for(int k = 0; k < 4; ++k){
     CHECK(m.insert(0, k, k) == M::Result::ok);
@@ -128,7 +128,7 @@ static void collisions_and_contention(){
 }
 
 static void backend_types(){
-  using Rules = flat_hash_map<FiveTuple, RuleData, 16, 32, 2>;
+  using Rules = flat_hash_map<FiveTuple, RuleData, 32, 2>;
   Rules rules{};
   FiveTuple key{0x01020304, 0x05060708, 1234, 443, 6};
   CHECK(rules.update(0, key, {17, 3}, 1) == Rules::Result::ok);
@@ -138,7 +138,7 @@ static void backend_types(){
   CHECK(rules.lookup_copy(key, rule) == Rules::Result::ok);
   CHECK(rule.id == 18 && rule.action == 4);
 
-  using Rates = flat_hash_map<RateLimitKey, RateLimitData, 16, 32, 2>;
+  using Rates = flat_hash_map<RateLimitKey, RateLimitData, 32, 2>;
   Rates rates{};
   RateLimitKey rk{1, 2, 18};
   CHECK(rates.insert(0, rk, {123, 1, 1000}) == Rates::Result::ok);
@@ -147,7 +147,7 @@ static void backend_types(){
   __atomic_fetch_add(&rate->tokens, 1, __ATOMIC_RELAXED);
   CHECK(rates.lookup(rk)->tokens == 2);
 
-  using Queries = flat_hash_map<uint32_t, InneripQueryData, 16, 32, 2>;
+  using Queries = flat_hash_map<uint32_t, InneripQueryData, 32, 2>;
   Queries queries{};
   CHECK(queries.insert(0, 123, {UINT32_MAX}) == Queries::Result::ok);
   __atomic_store_n(&queries.lookup(123)->id, 7u, __ATOMIC_RELEASE);
@@ -155,7 +155,7 @@ static void backend_types(){
 }
 
 static void bytewise_keys(){
-  using Floats = flat_hash_map<double, int, 8, 8, 1>;
+  using Floats = flat_hash_map<double, int, 8, 1>;
   Floats f{};
   CHECK(f.insert(0, 0.0, 1) == Floats::Result::ok);
   CHECK(f.insert(0, -0.0, 2) == Floats::Result::ok);
@@ -166,7 +166,7 @@ static void bytewise_keys(){
   CHECK(*f.lookup(0.0) == 1 && *f.lookup(-0.0) == 2);
 
   struct Padded{ uint8_t a; uint32_t b; };
-  using M = flat_hash_map<Padded, int, 8, 8, 1>;
+  using M = flat_hash_map<Padded, int, 8, 1>;
   static_assert(offsetof(Padded, b) > 1);
   M m{};
   Padded a;

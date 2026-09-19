@@ -10,7 +10,7 @@
 static int failures = 0;
 #define CHECK(c) do{ if(!(c)){ std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } }while(0)
 
-using Map = flat_hash_map<int, int, 256, 4096, 4>;
+using Map = flat_hash_map<int, int, 4096, 4>;
 alignas(Map) static unsigned char backing[sizeof(Map)];
 
 struct Point{
@@ -22,13 +22,13 @@ struct Rec{
   int tag;
   int vals[3];
 };
-using Map2 = flat_hash_map<Rec, int, 128, 1024, 4>;
+using Map2 = flat_hash_map<Rec, int, 1024, 4>;
 alignas(Map2) static unsigned char backing2[sizeof(Map2)];
 
-using MapArr = flat_hash_map<int[4], int, 128, 1024, 4>;
+using MapArr = flat_hash_map<int[4], int, 1024, 4>;
 alignas(MapArr) static unsigned char backing3[sizeof(MapArr)];
 
-using MapSmall = flat_hash_map<int, int, 64, 512, 2>;
+using MapSmall = flat_hash_map<int, int, 512, 2>;
 
 int main(){
   std::memset(backing, 0xa5, sizeof(backing));

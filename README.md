@@ -25,7 +25,7 @@ make -C tests test
 
 ```cpp
 using Map = flat_hash_map<MyKey, MyVal,
-  /*BucketCount*/ 2048, /*Capacity*/ 60000, /*MaxThreads*/ 8>;
+  /*Capacity*/ 60000, /*MaxThreads*/ 8>;
 
 // One creator, on fresh shared memory, before publishing it to attachers:
 Map* map = new (shared_memory) Map;
@@ -36,6 +36,21 @@ MyVal copy;
 r = map->lookup_copy(key, copy);   // ok / absent
 map->iterate([](const MyKey& k, MyVal& copied_value) {});
 ```
+
+The bucket count defaults to `std::bit_ceil(Capacity)`, rounding the live-entry
+limit up to a power of two (65,536 buckets in this example). `BlockDivisor`
+defaults to 4. For explicit sizing, the full template argument order is:
+
+```cpp
+using TunedMap = flat_hash_map<MyKey, MyVal,
+  /*Capacity*/ 60000, /*MaxThreads*/ 8,
+  /*BlockDivisor*/ 4, /*BucketCount*/ 2048>;
+```
+
+`BucketCount` previously preceded `Capacity`; move it to the final position when
+migrating explicit instantiations. Fewer buckets save metadata space but increase
+average collision-chain length and potential writer contention. The three bucket
+arrays use 16 bytes per bucket, excluding surrounding alignment padding.
 
 Ordinary objects are ready after default construction (`Map map;`); no separate
 initialization call is needed. The constructor initializes the embedded allocator

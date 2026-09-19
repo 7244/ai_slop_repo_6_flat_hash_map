@@ -27,7 +27,7 @@ static typename M::Result retry(Fn&& fn){
 
 template <uintptr_t Buckets>
 static void churn(){
-  using M = flat_hash_map<uint64_t, Value, Buckets, 64, 4>;
+  using M = flat_hash_map<uint64_t, Value, 64, 4, 4, Buckets>;
   M m{};
   for(uint64_t k = 0; k < M::max_entries; ++k){
     CHECK(m.insert(0, k, {k, 0, UINT64_MAX}) == M::Result::ok);
@@ -111,7 +111,7 @@ static void churn(){
 }
 
 static void concurrent_capacity(){
-  using M = flat_hash_map<int, int, 32, 31, 4>;
+  using M = flat_hash_map<int, int, 31, 4>;
   M m{};
   std::atomic<bool> start{false};
   std::atomic<unsigned> inserted{0};

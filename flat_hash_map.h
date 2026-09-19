@@ -14,10 +14,10 @@
 template<
   typename K,
   typename V,
-  uintptr_t BucketCount,
   uintptr_t Capacity,
   uintptr_t MaxThreads,
-  uintptr_t BlockDivisor = 4
+  uintptr_t BlockDivisor = 4,
+  uintptr_t BucketCount = std::bit_ceil(Capacity)
 >
 struct flat_hash_map{
   static_assert(!std::is_volatile_v<K> && !std::is_const_v<K>);

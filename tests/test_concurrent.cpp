@@ -9,7 +9,7 @@ static std::atomic<int> failures{0};
 
 static constexpr uintptr_t TN = 8;
 static constexpr int PER = 5000;
-using Map = flat_hash_map<int, int, 2048, 60000, TN>;
+using Map = flat_hash_map<int, int, 60000, TN>;
 alignas(Map) static unsigned char backing[sizeof(Map)];
 static Map* m;
 

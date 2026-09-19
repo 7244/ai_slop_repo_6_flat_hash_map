@@ -13,7 +13,7 @@ static constexpr uint64_t Seeds[] = {0, 31, UINT64_MAX};
 template <size_t Bytes>
 static void vectors(const std::array<uint64_t, 3>& expected){
   using Key = std::array<unsigned char, Bytes>;
-  using M = flat_hash_map<Key, uint32_t, 8, 1, 1>;
+  using M = flat_hash_map<Key, uint32_t, 1, 1>;
   auto key = std::make_unique<Key>();
   for(size_t i = 0; i < Bytes; ++i){
     (*key)[i] = (unsigned char)(i * 131 + 17);
@@ -50,7 +50,7 @@ static void distribution(std::vector<uint64_t>& hashes, unsigned max_bucket){
 }
 
 static void sequential_keys(){
-  using M = flat_hash_map<uint32_t, uint32_t, 8, 1, 1>;
+  using M = flat_hash_map<uint32_t, uint32_t, 1, 1>;
   for(auto seed : Seeds){
     CHECK(M::hash_value(uint32_t{9}, seed) != M::hash_value(uint32_t{1771}, seed));
     std::vector<uint64_t> hashes;
@@ -72,7 +72,7 @@ static void former_collisions(){
     {{0x3a, 0x98}, {0x3b, 0xd9}, {0x84, 0x00}, {0x85, 0x41}}
   };
   using Key = std::array<unsigned char, 12>;
-  using M = flat_hash_map<Key, uint32_t, 4096, 4096, 1>;
+  using M = flat_hash_map<Key, uint32_t, 4096, 1>;
   std::vector<Key> keys(4096);
   for(size_t i = 0; i < keys.size(); ++i){
     for(size_t pair = 0; pair < 6; ++pair){

@@ -147,7 +147,7 @@ struct Value{
   uint32_t limit;
 };
 template <typename K>
-using Map = flat_hash_map<K, Value, 8192, 32768, MaxThreads>;
+using Map = flat_hash_map<K, Value, 32768, MaxThreads>;
 
 template <typename K>
 static K make_key(unsigned ti, uint32_t key){
