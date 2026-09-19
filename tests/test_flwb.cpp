@@ -14,7 +14,36 @@ constexpr uintptr_t DIV = 4;
 using F = flwb_t<uint64_t, TN, CAP, DIV>;
 alignas(F) static unsigned char backing[sizeof(F)];
 
+template <uintptr_t C, uintptr_t T, uintptr_t D>
+static void idle_cache_capacity(){
+  using Pool = flwb_t<uint64_t, T, C, D>;
+  Pool pool;
+  // Fill both caches of every other actor, with no outstanding allocations.
+  for(uintptr_t actor = 1; actor < T; ++actor){
+    for(uintptr_t i = 0; i < Pool::data_per_block; ++i){
+      auto id = pool.consume_unsafe(0);
+      pool.produce_unsafe(actor, id);
+    }
+  }
+  bool seen[Pool::data_amount]{};
+  for(uintptr_t i = 0; i < C; ++i){
+    auto id = pool.consume_unsafe(0);
+    CHECK(id < Pool::data_amount);
+    if(id < Pool::data_amount){
+      CHECK(!seen[id]);
+      seen[id] = true;
+    }
+  }
+}
+
 int main(){
+  idle_cache_capacity<16, 4, 4>();
+  idle_cache_capacity<65, 8, 1>();
+  idle_cache_capacity<65, 8, 64>();
+  idle_cache_capacity<7, 1, 1>();
+  idle_cache_capacity<16, 2, 4>();
+  idle_cache_capacity<1, 8, 4>();
+
   F* f = new (backing) F();
   std::printf("dpb=%llu da=%llu\n",
     (unsigned long long)F::data_per_block, (unsigned long long)F::data_amount);

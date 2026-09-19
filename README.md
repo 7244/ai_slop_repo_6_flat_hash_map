@@ -14,10 +14,10 @@ in `README.md` and `.gitignore`.
 `flwb.h` is an external dependency from [7244/flwb](https://github.com/7244/flwb).
 Use the original upstream header without modifications and keep it in
 `.gitignore`. All hash-map-specific adaptation belongs in `flat_hash_map.h`.
-The tested upstream revision is `a85dcfa0179e214a4d16b5e95c8936abe1cfc8eb`:
+The tested upstream revision is `2d2663d23bf2ff1c969e11b098470bd469a0f330`:
 
 ```sh
-curl -fL https://raw.githubusercontent.com/7244/flwb/a85dcfa0179e214a4d16b5e95c8936abe1cfc8eb/flwb.h -o flwb.h
+curl -fL https://raw.githubusercontent.com/7244/flwb/2d2663d23bf2ff1c969e11b098470bd469a0f330/flwb.h -o flwb.h
 make -C tests test
 ```
 
@@ -197,13 +197,11 @@ access to the old mapping and no reader registration or reader writes.
   readers can already traverse the updated bucket during that exchange.
 - IDs are never dropped, and there is no retirement queue.
 
-Let `T=MaxThreads`, `C=Capacity`, and let `B` be the block size selected by
-upstream `flwb_t<Entry,T,C,BlockDivisor>`. The map needs at least
-`M=C+T+2*B*(T-1)` slots to cover live entries, replacement spares, and idle caches.
-It chooses `Q=max(1,ceil(M/(B*T))-1)` and instantiates the unmodified four-argument
-allocator as `flwb_t<Entry,T,Q*B*T,Q>`. This keeps the block size exactly `B`
-while providing `D=(Q+1)*B*T >= M` slots. Both properties are checked at compile
-time. Rounding storage to groups of `T` blocks can add unused slots.
+Let `T=MaxThreads` and `C=Capacity`. The map instantiates
+`flwb_t<Entry,T,C+T,BlockDivisor>`, requesting `C` live entries plus one
+replacement spare per actor. Upstream selects the block size `B` and provides
+`D=round_up(C+T,B)+2*B*(T-1)` physical slots, including its own two-cache reserve
+for other actors. The map needs no additional allocator sizing calculation.
 
 An idle actor can hold at most `2*B` free IDs. When an insertion has reserved
 capacity but has not consumed an ID and its actor has exhausted both local
@@ -245,7 +243,8 @@ make -C tests test BUILD=build-asan CXXFLAGS='-g -fsanitize=address,undefined'
 make -C tests test BUILD=build-tsan CXXFLAGS='-g -fsanitize=thread'
 ```
 
-The tests cover allocator behavior, CRUD/flag/error semantics, bytewise and
+The tests cover allocator behavior and capacity with full idle-actor caches,
+CRUD/flag/error semantics, bytewise and
 backend key types, exact capacity with idle actors, repeated full-map
 replacement, forced contention, collision-chain mutation, reentrant iteration,
 concurrent copied-value integrity, in-place 8/16/32/64-bit atomic updates during

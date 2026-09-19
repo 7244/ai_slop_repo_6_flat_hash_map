@@ -50,16 +50,7 @@ struct flat_hash_map{
     uint32_t next;
   };
 
-  static constexpr uintptr_t allocator_block_size = flwb_t<Entry, MaxThreads, Capacity, BlockDivisor>::data_per_block;
-  static constexpr uintptr_t allocator_block_group = allocator_block_size * MaxThreads;
-  static constexpr uintptr_t allocator_min_slots =
-    Capacity + MaxThreads + 2 * allocator_block_size * (MaxThreads - 1);
-  static constexpr uintptr_t allocator_divisor =
-    (allocator_min_slots - 1) / allocator_block_group > 0 ?
-      (allocator_min_slots - 1) / allocator_block_group : 1;
-  using storage_t = flwb_t<Entry, MaxThreads, allocator_divisor * allocator_block_group, allocator_divisor>;
-  static_assert(storage_t::data_per_block == allocator_block_size);
-  static_assert(storage_t::data_amount >= allocator_min_slots);
+  using storage_t = flwb_t<Entry, MaxThreads, Capacity + MaxThreads, BlockDivisor>;
   static_assert(storage_t::data_amount < (uintptr_t)EMPTY);
 
   static constexpr uint64_t Magic = 0x464C42574D4150ULL;
