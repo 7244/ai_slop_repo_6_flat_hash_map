@@ -137,19 +137,39 @@ struct Key{
   uint32_t dst_ip;
   uint32_t id;
 };
+struct __attribute__((packed)) Key13{
+  Key fields;
+  uint8_t protocol;
+};
 struct Value{
   uint64_t time;
   uint64_t tokens;
   uint32_t limit;
 };
-using Map = flat_hash_map<Key, Value, 8192, 32768, MaxThreads>;
+template <typename K>
+using Map = flat_hash_map<K, Value, 8192, 32768, MaxThreads>;
 
+template <typename K>
+static K make_key(unsigned ti, uint32_t key){
+  if constexpr(std::is_same_v<K, uint32_t>){
+    return ti * 1024 + key;
+  }else if constexpr(std::is_same_v<K, uint64_t>){
+    return ((uint64_t)ti << 32) | key;
+  }else if constexpr(std::is_same_v<K, Key>){
+    return {ti, key, 42};
+  }else{
+    return {{ti, key, 42}, 6};
+  }
+}
+
+template <typename K>
 static void map_bench(bool churn, unsigned threads){
-  auto map = std::make_unique<Map>();
+  using M = Map<K>;
+  auto map = std::make_unique<M>();
   map->init_creator(31);
   for(unsigned ti = 0; ti < threads; ++ti){
     for(uint32_t key = 0; key < 1024; ++key){
-      if(map->insert(ti, {ti, key, 42}, {0, 0, 100}) != Map::Result::ok){
+      if(map->insert(ti, make_key<K>(ti, key), {0, 0, 100}) != M::Result::ok){
         std::abort();
       }
     }
@@ -159,17 +179,17 @@ static void map_bench(bool churn, unsigned threads){
       auto retry = [&](auto&& op){
         for(;;){
           auto r = op();
-          if(r == Map::Result::ok){
+          if(r == M::Result::ok){
             return;
           }
-          if(r != Map::Result::contention){
+          if(r != M::Result::contention){
             std::abort();
           }
           ++stats.retries;
         }
       };
       for(unsigned i = 0; i < Iterations; ++i){
-        Key key{ti, i % 1024, 42};
+        K key = make_key<K>(ti, i % 1024);
         if(churn){
           retry([&]{ return map->erase(ti, key); });
           retry([&]{ return map->insert(ti, key, {i, i, 100}); });
@@ -184,17 +204,27 @@ static void map_bench(bool churn, unsigned threads){
   }
 }
 
+template <typename K>
+static void map_benches(){
+  std::printf("key bytes=%zu map bytes=%zu\n", sizeof(K), sizeof(Map<K>));
+  for(unsigned threads : {1u, 4u, 8u}){
+    map_bench<K>(false, threads);
+    map_bench<K>(true, threads);
+  }
+}
+
 int main(int argc, char** argv){
   if(argc != 2 || (std::strcmp(argv[1], "map") != 0 && std::strcmp(argv[1], "alloc") != 0)){
     std::fprintf(stderr, "usage: %s map|alloc\n", argv[0]);
     return 1;
   }
-  std::printf("map bytes=%zu\n", sizeof(Map));
-  for(unsigned threads : {1u, 4u, 8u}){
-    if(std::strcmp(argv[1], "map") == 0){
-      map_bench(false, threads);
-      map_bench(true, threads);
-    }else{
+  if(std::strcmp(argv[1], "map") == 0){
+    map_benches<uint32_t>();
+    map_benches<uint64_t>();
+    map_benches<Key>();
+    map_benches<Key13>();
+  }else{
+    for(unsigned threads : {1u, 4u, 8u}){
       using Pool = flwb_t<uint32_t, MaxThreads, 8192, 4>;
       allocator_bench<Pool, 1>("flwb cached", threads);
       allocator_bench<CasPool, 1>("CAS stack pairs", threads);

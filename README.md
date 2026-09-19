@@ -87,6 +87,13 @@ consistently or use padding-free keys. Copying key representations with
 `memcpy` preserves their identity. Floating-point keys are bitwise as well:
 `+0` and `-0` differ, and identical NaN representations match.
 
+Hashing uses an in-header, fixed-key-size specialization of
+[rapidhash V3 Nano](https://github.com/Nicoshev/rapidhash/tree/1ae7842f59f25929a338e5a76e3fa350673e48e1).
+The creator precomputes seed-only mixing; the seed participates in hashing the
+key bytes. Short keys use bounded `memcpy` word loads, including packed and
+unaligned keys. The 12/13-byte paths reuse 32-bit words to avoid wide loads
+across freshly stored fields while producing the same upstream hash values.
+
 The backend's packed `FiveTuple`, integer-only `RateLimitKey`, and `uint32_t`
 keys work directly. Pointers inside keys or values remain the caller's
 responsibility when mapping at different addresses.
@@ -171,7 +178,7 @@ bucket_sequences[BucketCount] even = stable, odd = publication in progress
 writer_locks[BucketCount] one writer per bucket, independent across buckets
 flwb<Entry>              preallocated entries + per-actor allocation/recycling
 spares[MaxThreads]       replacement Entry ID + allocator mapping base per actor
-live_count, hash_seed, initialization marker
+live_count, prepared hash_seed, initialization marker
 
 Entry = { cached_hash, key, value, next_entry_id }
 ```
@@ -229,6 +236,10 @@ is not recoverable by resetting a lock after a timeout.
 template instantiation and build/layout. Supported targets must have native
 lock-free 8/32/64-bit atomics.
 
+The rapidhash version uses a new initialization marker. Segments created with
+the previous hash must be recreated or migrated before use with this version;
+`is_initialized()` rejects their old marker. Never reinitialize a live segment.
+
 ## Verification
 
 `make -C tests test` uses Clang by default. The GCC example pins upstream's
@@ -245,7 +256,9 @@ make -C tests test BUILD=build-tsan CXXFLAGS='-g -fsanitize=thread'
 
 The tests cover allocator behavior and capacity with full idle-actor caches,
 CRUD/flag/error semantics, bytewise and
-backend key types, exact capacity with idle actors, repeated full-map
+backend key types, upstream hash vectors across short/tail/block boundaries,
+unaligned hashing, sequential-key distribution and a 4096-key former collision
+family, exact capacity with idle actors, repeated full-map
 replacement, forced contention, collision-chain mutation, reentrant iteration,
 concurrent copied-value integrity, in-place 8/16/32/64-bit atomic updates during
 copy lookup and iteration, padding preservation, underaligned/array copies,
@@ -262,9 +275,19 @@ running elsewhere).
 the first available CPUs and reports aggregate operations per second and
 contention retries at 1, 4, and 8 writers (skipping unavailable CPU counts).
 Upstream allocator spins are internal and are not counted as retries.
-Map workloads use 12-byte keys and 24-byte values, with replacement-only and
-erase/insert traffic. Allocator workloads compare unmodified upstream `flwb`
+Map workloads use 4-, 8-, 12-, and packed 13-byte keys and 24-byte values, with
+replacement-only and erase/insert traffic. Keys are constructed in the timed
+loop to include the cost of hashing freshly written fields.
+Allocator workloads compare unmodified upstream `flwb`
 with a tagged CAS free stack, both for individual allocate/return pairs and
 1024-ID bursts that force
 `flwb` block exchanges. Run binaries sequentially on the same machine when
 comparing builds; timings are workload- and topology-dependent.
+
+`make -C tests bench-hash` separately measures hash throughput and successful
+`lookup_copy` operations for 4/8/12/13/24/64-byte keys. It pins execution to the
+first available CPU and uses 8192 precomputed keys, reporting ns/op, Mops/s, and
+a checksum. For before/after comparisons, compile identical benchmark sources
+against each header version with the same flags, alternate sequential runs,
+discard a warmup run, and compare medians. Hash throughput is not single-call
+latency; the map benchmarks capture the additional traversal and mutation costs.

@@ -3,6 +3,7 @@
 // Fixed-capacity, shared-memory hash map. See README.md for synchronization,
 // bytewise key identity, allocator accounting, and returned-pointer contracts.
 #include <cerrno>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -53,7 +54,7 @@ struct flat_hash_map{
   using storage_t = flwb_t<Entry, MaxThreads, Capacity + MaxThreads, BlockDivisor>;
   static_assert(storage_t::data_amount < (uintptr_t)EMPTY);
 
-  static constexpr uint64_t Magic = 0x464C42574D4150ULL;
+  static constexpr uint64_t Magic = 0x02464C42574D4150ULL;
 
   storage_t flwb;
   uint32_t bucket_heads[BucketCount];
@@ -67,30 +68,128 @@ struct flat_hash_map{
   alignas(storage_t) uint64_t hash_seed;
   uint64_t magic;
 
-  static constexpr uint64_t hash_mix64(uint64_t h, uint64_t v) noexcept{
-    return h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+  // rapidhash V3 Nano, specialized for a compile-time key size.
+  // https://github.com/Nicoshev/rapidhash
+  // Revision: 1ae7842f59f25929a338e5a76e3fa350673e48e1
+  // Copyright (C) 2025 Nicolas De Carli
+  //
+  // Permission is hereby granted, free of charge, to any person obtaining a copy
+  // of this software and associated documentation files (the "Software"), to deal
+  // in the Software without restriction, including without limitation the rights
+  // to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  // copies of the Software, and to permit persons to whom the Software is
+  // furnished to do so, subject to the following conditions:
+  //
+  // The above copyright notice and this permission notice shall be included in all
+  // copies or substantial portions of the Software.
+  //
+  // THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  // IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  // FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  // AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  // SOFTWARE.
+  static constexpr uint64_t hash_secret[3] = {
+    0x2d358dccaa6c78a5ULL, 0x8bb84b93962eacc9ULL, 0x4b33a62ed433d4a3ULL
+  };
+  static constexpr void hash_multiply(uint64_t& a, uint64_t& b) noexcept{
+#if defined(__SIZEOF_INT128__)
+    __uint128_t product = (__uint128_t)a * b;
+    a = (uint64_t)product;
+    b = (uint64_t)(product >> 64);
+#else
+    uint64_t hh = (a >> 32) * (b >> 32);
+    uint64_t hl = (a >> 32) * (uint32_t)b;
+    uint64_t lh = (uint32_t)a * (b >> 32);
+    uint64_t ll = (uint64_t)(uint32_t)a * (uint32_t)b;
+    uint64_t mid = ll + (hl << 32);
+    uint64_t carry = mid < ll;
+    a = mid + (lh << 32);
+    b = hh + (hl >> 32) + (lh >> 32) + carry + (a < mid);
+#endif
+  }
+  static constexpr uint64_t hash_mix64(uint64_t a, uint64_t b) noexcept{
+    hash_multiply(a, b);
+    return a ^ b;
+  }
+  static constexpr uint64_t prepare_hash_seed(uint64_t seed) noexcept{
+    return seed ^ hash_mix64(seed ^ hash_secret[2], hash_secret[1]);
+  }
+  template <typename Word>
+  static Word hash_read(const unsigned char* p) noexcept{
+    Word word;
+    __builtin_memcpy(&word, p, sizeof(word));
+    if constexpr(std::endian::native == std::endian::big){
+      word = std::byteswap(word);
+    }
+    return word;
   }
   template <typename T>
-  static uint64_t hash_value(const T& v) noexcept{
+  static uint64_t hash_prepared(const T& v, uint64_t seed) noexcept{
     const auto* p = (const unsigned char*)&v;
-    uint64_t h = 0xf764ULL;
-    for(size_t i = 0; i < sizeof(T); ++i){
-      h = hash_mix64(h, p[i]);
+    uint64_t a;
+    uint64_t b;
+    size_t remaining = sizeof(T);
+    if constexpr(sizeof(T) <= 16){
+      if constexpr(sizeof(T) == 12 || sizeof(T) == 13){
+        // Reuse the middle word to avoid wide loads across freshly stored fields.
+        seed ^= sizeof(T);
+        uint64_t middle = hash_read<uint32_t>(p + 4);
+        a = hash_read<uint32_t>(p) | (middle << 32);
+        b = middle | ((uint64_t)hash_read<uint32_t>(p + 8) << 32);
+        if constexpr(sizeof(T) == 13){
+          b = (b >> 8) | ((uint64_t)p[12] << 56);
+        }
+      }else if constexpr(sizeof(T) >= 8){
+        seed ^= sizeof(T);
+        a = hash_read<uint64_t>(p);
+        b = hash_read<uint64_t>(p + sizeof(T) - 8);
+      }else if constexpr(sizeof(T) >= 4){
+        seed ^= sizeof(T);
+        a = hash_read<uint32_t>(p);
+        b = hash_read<uint32_t>(p + sizeof(T) - 4);
+      }else{
+        a = ((uint64_t)p[0] << 45) | p[sizeof(T) - 1];
+        b = p[sizeof(T) >> 1];
+      }
+    }else{
+      if constexpr(sizeof(T) > 48){
+        uint64_t see1 = seed;
+        uint64_t see2 = seed;
+        do{
+          seed = hash_mix64(hash_read<uint64_t>(p) ^ hash_secret[0], hash_read<uint64_t>(p + 8) ^ seed);
+          see1 = hash_mix64(hash_read<uint64_t>(p + 16) ^ hash_secret[1], hash_read<uint64_t>(p + 24) ^ see1);
+          see2 = hash_mix64(hash_read<uint64_t>(p + 32) ^ hash_secret[2], hash_read<uint64_t>(p + 40) ^ see2);
+          p += 48;
+          remaining -= 48;
+        }while(remaining > 48);
+        seed ^= see1 ^ see2;
+      }
+      if(remaining > 16){
+        seed = hash_mix64(hash_read<uint64_t>(p) ^ hash_secret[2], hash_read<uint64_t>(p + 8) ^ seed);
+        if(remaining > 32){
+          seed = hash_mix64(hash_read<uint64_t>(p + 16) ^ hash_secret[2], hash_read<uint64_t>(p + 24) ^ seed);
+        }
+      }
+      a = hash_read<uint64_t>(p + remaining - 16) ^ remaining;
+      b = hash_read<uint64_t>(p + remaining - 8);
     }
-    return h;
+    a ^= hash_secret[1];
+    b ^= seed;
+    hash_multiply(a, b);
+    return hash_mix64(a ^ 0xaaaaaaaaaaaaaaaaULL, b ^ hash_secret[1] ^ remaining);
+  }
+  template <typename T>
+  static uint64_t hash_value(const T& v, uint64_t seed = 0) noexcept{
+    return hash_prepared(v, prepare_hash_seed(seed));
   }
   template <typename T>
   static bool values_equal(const T& a, const T& b) noexcept{
     return std::memcmp(&a, &b, sizeof(T)) == 0;
   }
   uint64_t hash_for(const K& key) const noexcept{
-    uint64_t h = hash_mix64(hash_value(key), hash_seed);
-    h ^= h >> 30;
-    h *= 0xbf58476d1ce4e5b9ULL;
-    h ^= h >> 27;
-    h *= 0x94d049bb133111ebULL;
-    h ^= h >> 31;
-    return h;
+    return hash_prepared(key, hash_seed);
   }
   static constexpr uint32_t bucket_of(uint64_t h) noexcept{
     return (uint32_t)(h % (uint64_t)BucketCount);
@@ -452,7 +551,7 @@ struct flat_hash_map{
       spares[i].id = flwb.consume_unsafe(i);
     }
     live_count = 0;
-    hash_seed = seed;
+    hash_seed = prepare_hash_seed(seed);
     __atomic_store_n(&magic, Magic, __ATOMIC_RELEASE);
   }
   bool is_initialized() const noexcept{
