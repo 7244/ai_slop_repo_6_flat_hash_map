@@ -11,7 +11,6 @@
 static void independent_buckets(){
   using M = flat_hash_map<uint32_t, uint32_t, 16, 64, 2>;
   M m{};
-  m.init_creator(31);
   uint32_t a = 0;
   uint32_t b = 1;
   auto bucket = M::bucket_of(m.hash_for(a));
@@ -34,7 +33,6 @@ template <uintptr_t C, uintptr_t T, uintptr_t D>
 static void concurrent_recycling(){
   using M = flat_hash_map<uint32_t, uint32_t, 16, C, T, D>;
   M m{};
-  m.init_creator(31);
   std::barrier phase(T);
   std::thread writers[T];
   for(uintptr_t ti = 0; ti < T; ++ti){
@@ -83,7 +81,7 @@ static void writer_remapping(){
     CHECK(view != MAP_FAILED);
   }
   CHECK(close(fd) == 0);
-  views[0]->init_creator(31);
+  views[0] = new (views[0]) M;
   unsigned current = 0;
   auto activate = [&]{
     CHECK(mprotect(views[current], sizeof(M), PROT_NONE) == 0);
@@ -115,7 +113,6 @@ template <uintptr_t C, uintptr_t T, uintptr_t D>
 static void idle_caches(){
   using M = flat_hash_map<uint32_t, uint32_t, 16, C, T, D>;
   M m{};
-  m.init_creator(31);
   for(uintptr_t actor = 0; actor < T; ++actor){
     for(unsigned round = 0; round < 32; ++round){
       for(uint32_t key = 0; key < C; ++key){

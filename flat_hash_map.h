@@ -54,8 +54,6 @@ struct flat_hash_map{
   using storage_t = flwb_t<Entry, MaxThreads, Capacity + MaxThreads, BlockDivisor>;
   static_assert(storage_t::data_amount < (uintptr_t)EMPTY);
 
-  static constexpr uint64_t Magic = 0x02464C42574D4150ULL;
-
   storage_t flwb;
   uint32_t bucket_heads[BucketCount];
   uint64_t bucket_sequences[BucketCount];
@@ -66,7 +64,6 @@ struct flat_hash_map{
   }spares[MaxThreads];
   alignas(storage_t) uint64_t live_count;
   alignas(storage_t) uint64_t hash_seed;
-  uint64_t magic;
 
   // rapidhash V3 Nano, specialized for a compile-time key size.
   // https://github.com/Nicoshev/rapidhash
@@ -539,8 +536,7 @@ struct flat_hash_map{
     return EINVAL;
   }
 
-  void init_creator(uint64_t seed) noexcept{
-    new (&flwb) storage_t();
+  flat_hash_map() noexcept{
     for(uintptr_t i = 0; i < BucketCount; ++i){
       bucket_heads[i] = EMPTY;
       bucket_sequences[i] = 0;
@@ -551,10 +547,6 @@ struct flat_hash_map{
       spares[i].id = flwb.consume_unsafe(i);
     }
     live_count = 0;
-    hash_seed = prepare_hash_seed(seed);
-    __atomic_store_n(&magic, Magic, __ATOMIC_RELEASE);
-  }
-  bool is_initialized() const noexcept{
-    return __atomic_load_n(&magic, __ATOMIC_ACQUIRE) == Magic;
+    hash_seed = prepare_hash_seed(0);
   }
 };

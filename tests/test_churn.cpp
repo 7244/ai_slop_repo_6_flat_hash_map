@@ -29,7 +29,6 @@ template <uintptr_t Buckets>
 static void churn(){
   using M = flat_hash_map<uint64_t, Value, Buckets, 64, 4>;
   M m{};
-  m.init_creator(43);
   for(uint64_t k = 0; k < M::max_entries; ++k){
     CHECK(m.insert(0, k, {k, 0, UINT64_MAX}) == M::Result::ok);
   }
@@ -114,7 +113,6 @@ static void churn(){
 static void concurrent_capacity(){
   using M = flat_hash_map<int, int, 32, 31, 4>;
   M m{};
-  m.init_creator(3);
   std::atomic<bool> start{false};
   std::atomic<unsigned> inserted{0};
   std::thread writers[4];

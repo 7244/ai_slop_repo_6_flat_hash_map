@@ -67,10 +67,6 @@ static int child_main(const char* path, int idx){
   std::printf("child %d base=%p\n", idx, base);
   std::fflush(stdout);
   Map* m = (Map*)base;
-  if(!m->is_initialized()){
-    std::printf("child %d not initialized\n", idx);
-    return 2;
-  }
   Aux* aux = aux_of(base);
   int start = idx * 100000;
   for(int i = 0; i < PER; ++i){
@@ -142,8 +138,7 @@ int main(int argc, char** argv){
     return 2;
   }
   std::printf("parent base=%p\n", base);
-  Map* m = (Map*)base;
-  m->init_creator(31337);
+  Map* m = new (base) Map;
   Aux* aux = aux_of(base);
   for(uintptr_t i = 0; i < TN; ++i){
     aux->child_hits[i] = 0;

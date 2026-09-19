@@ -37,8 +37,7 @@ static_assert(sizeof(RateLimitKey) == 12);
 template <uintptr_t C, uintptr_t T, uintptr_t D>
 static void capacity_test(){
   using M = flat_hash_map<int, int, 8, C, T, D>;
-  M m{};
-  m.init_creator(71);
+  M m;
   for(uintptr_t actor = 0; actor < T; ++actor){
     for(int round = 0; round < 8; ++round){
       for(int k = 0; k < (int)C; ++k){
@@ -71,7 +70,6 @@ static void capacity_test(){
 static void collisions_and_contention(){
   using M = flat_hash_map<int, int, 1, 4, 2>;
   M m{};
-  m.init_creator(0);
   for(int k = 0; k < 4; ++k){
     CHECK(m.insert(0, k, k) == M::Result::ok);
   }
@@ -132,7 +130,6 @@ static void collisions_and_contention(){
 static void backend_types(){
   using Rules = flat_hash_map<FiveTuple, RuleData, 16, 32, 2>;
   Rules rules{};
-  rules.init_creator(19);
   FiveTuple key{0x01020304, 0x05060708, 1234, 443, 6};
   CHECK(rules.update(0, key, {17, 3}, 1) == Rules::Result::ok);
   CHECK(rules.update(0, key, {18, 4}, 1) == Rules::Result::exists);
@@ -143,7 +140,6 @@ static void backend_types(){
 
   using Rates = flat_hash_map<RateLimitKey, RateLimitData, 16, 32, 2>;
   Rates rates{};
-  rates.init_creator(19);
   RateLimitKey rk{1, 2, 18};
   CHECK(rates.insert(0, rk, {123, 1, 1000}) == Rates::Result::ok);
   RateLimitData* rate = rates.lookup(rk);
@@ -153,7 +149,6 @@ static void backend_types(){
 
   using Queries = flat_hash_map<uint32_t, InneripQueryData, 16, 32, 2>;
   Queries queries{};
-  queries.init_creator(19);
   CHECK(queries.insert(0, 123, {UINT32_MAX}) == Queries::Result::ok);
   __atomic_store_n(&queries.lookup(123)->id, 7u, __ATOMIC_RELEASE);
   CHECK(queries.lookup(123)->id == 7);
@@ -162,7 +157,6 @@ static void backend_types(){
 static void bytewise_keys(){
   using Floats = flat_hash_map<double, int, 8, 8, 1>;
   Floats f{};
-  f.init_creator(1);
   CHECK(f.insert(0, 0.0, 1) == Floats::Result::ok);
   CHECK(f.insert(0, -0.0, 2) == Floats::Result::ok);
   double nan = std::bit_cast<double>(UINT64_C(0x7ff8000000000001));
@@ -175,7 +169,6 @@ static void bytewise_keys(){
   using M = flat_hash_map<Padded, int, 8, 8, 1>;
   static_assert(offsetof(Padded, b) > 1);
   M m{};
-  m.init_creator(1);
   Padded a;
   Padded b;
   std::memset(&a, 0, sizeof(a));

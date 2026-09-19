@@ -28,7 +28,6 @@ template <size_t Bytes>
 static void bench(){
   using M = flat_hash_map<Key<Bytes>, uint64_t, Entries, Entries, 1>;
   auto map = std::make_unique<M>();
-  map->init_creator(31);
   auto keys = std::make_unique<std::array<Key<Bytes>, Entries>>();
   uint64_t random = 1;
   for(uint32_t i = 0; i < Entries; ++i){

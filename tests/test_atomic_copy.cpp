@@ -15,7 +15,6 @@ template <typename T>
 static void concurrent_field_update(){
   using M = flat_hash_map<uint32_t, Value<T>, 8, 8, 1>;
   M m{};
-  m.init_creator(17);
   CHECK(m.insert(0, 1, {0}) == M::Result::ok);
   auto* p = m.lookup(1);
   CHECK(p);
@@ -62,7 +61,6 @@ static_assert(sizeof(Padded) == 8 && alignof(Padded) == 8);
 static void padded_representations(){
   using M = flat_hash_map<Padded, Padded, 1, 2, 1>;
   M m{};
-  m.init_creator(3);
   Padded a;
   Padded b;
   std::memset(&a, 0x55, sizeof(a));
@@ -96,7 +94,6 @@ template <typename T>
 static void array_copies(){
   using M = flat_hash_map<T, T, 8, 8, 1>;
   M m{};
-  m.init_creator(5);
   T key;
   T value;
   std::memset(&key, 0x55, sizeof(key));
@@ -125,7 +122,6 @@ static void packed_copies(){
   using M = flat_hash_map<uint8_t, Packed, 8, 8, 1>;
   static_assert(offsetof(M::Entry, value) % alignof(uint32_t) != 0);
   M m{};
-  m.init_creator(7);
   CHECK(m.insert(0, 1, {0x12345678}) == M::Result::ok);
   for(uint32_t i = 0; i < 100; ++i){
     CHECK(m.replace(0, 1, {i}) == M::Result::ok);

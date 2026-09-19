@@ -31,10 +31,13 @@ alignas(MapArr) static unsigned char backing3[sizeof(MapArr)];
 using MapSmall = flat_hash_map<int, int, 64, 512, 2>;
 
 int main(){
-  Map* m = new (backing) Map();
-  m->init_creator(12345);
-  CHECK(m->is_initialized());
+  std::memset(backing, 0xa5, sizeof(backing));
+  Map* m = new (backing) Map;
   CHECK(m->size() == 0);
+  CHECK(m->lookup(0) == nullptr);
+  int empty_copy = -1;
+  CHECK(m->lookup_copy(0, empty_copy) == Map::Result::absent && empty_copy == -1);
+  m->iterate([](const int&, int&){ CHECK(false); });
 
   for(int i = 1; i <= 1000; ++i){
     CHECK(m->insert(0, i, i * 10) == Map::Result::ok);
@@ -80,7 +83,6 @@ int main(){
 
   // struct keys: nested aggregates + fixed arrays
   Map2* m2 = new (backing2) Map2();
-  m2->init_creator(999);
   Rec r1{{1, 2}, 3, {4, 5, 6}};
   Rec r2{{1, 2}, 3, {4, 5, 7}};
   CHECK(m2->insert(0, r1, 111) == Map2::Result::ok);
@@ -90,7 +92,6 @@ int main(){
   CHECK(*m2->lookup(r2) == 333);
 
   MapArr* m3 = new (backing3) MapArr();
-  m3->init_creator(555);
   int k1[4] = {1, 2, 3, 4};
   int k2[4] = {1, 2, 3, 5};
   CHECK(m3->insert(0, k1, 10) == MapArr::Result::ok);
@@ -102,7 +103,6 @@ int main(){
   size_t bytes = sizeof(MapSmall);
   alignas(MapSmall) static unsigned char small_backing[sizeof(MapSmall)];
   MapSmall* ms = new (small_backing) MapSmall();
-  ms->init_creator(1);
   uintptr_t live = 0;
   MapSmall::Result r = MapSmall::Result::ok;
   for(uintptr_t i = 0; i < MapSmall::slot_capacity() + 1000; ++i){
@@ -133,10 +133,8 @@ int main(){
   void* v2 = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   CHECK(v1 != MAP_FAILED && v2 != MAP_FAILED && v1 != v2);
   std::printf("views: %p vs %p\n", v1, v2);
-  MapSmall* a = (MapSmall*)v1;
+  MapSmall* a = new (v1) MapSmall;
   MapSmall* b = (MapSmall*)v2;
-  a->init_creator(4242);
-  CHECK(b->is_initialized());
   CHECK(a->insert(0, 11, 110) == MapSmall::Result::ok);
   int* pv = b->lookup(11);
   CHECK(pv && *pv == 110);
@@ -153,7 +151,6 @@ int main(){
   void* v3 = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
   CHECK(v3 != MAP_FAILED);
   const MapSmall* readonly = (const MapSmall*)v3;
-  CHECK(readonly->is_initialized());
   for(auto& word : a->writer_locks){
     CHECK(MapSmall::try_lock(word));
   }

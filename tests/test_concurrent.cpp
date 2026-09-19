@@ -101,7 +101,6 @@ static void reader(){
 
 int main(){
   m = new (backing) Map();
-  m->init_creator(20260717);
   std::printf("cap=%llu dpb=%llu\n",
     (unsigned long long)Map::slot_capacity(),
     (unsigned long long)Map::storage_t::data_per_block);

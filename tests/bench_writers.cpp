@@ -166,7 +166,6 @@ template <typename K>
 static void map_bench(bool churn, unsigned threads){
   using M = Map<K>;
   auto map = std::make_unique<M>();
-  map->init_creator(31);
   for(unsigned ti = 0; ti < threads; ++ti){
     for(uint32_t key = 0; key < 1024; ++key){
       if(map->insert(ti, make_key<K>(ti, key), {0, 0, 100}) != M::Result::ok){

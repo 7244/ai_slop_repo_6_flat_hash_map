@@ -18,28 +18,25 @@ static void vectors(const std::array<uint64_t, 3>& expected){
   for(size_t i = 0; i < Bytes; ++i){
     (*key)[i] = (unsigned char)(i * 131 + 17);
   }
+  M m;
+  CHECK(m.hash_for(*key) == expected[0]);
+  CHECK(M::hash_value(*key) == expected[0]);
   for(size_t s = 0; s < expected.size(); ++s){
-    M m{};
-    m.init_creator(Seeds[s]);
-    CHECK(m.hash_for(*key) == expected[s]);
     CHECK(M::hash_value(*key, Seeds[s]) == expected[s]);
-    if(s == 0){
-      CHECK(M::hash_value(*key) == expected[s]);
-    }
     unsigned char storage[Bytes + 7];
     for(size_t offset = 0; offset < 8; ++offset){
       auto* unaligned = new (storage + offset) Key(*key);
-      CHECK(m.hash_for(*unaligned) == expected[s]);
+      CHECK(M::hash_value(*unaligned, Seeds[s]) == expected[s]);
     }
     for(auto& byte : *key){
       byte ^= 0x80;
-      CHECK(m.hash_for(*key) != expected[s]);
+      CHECK(M::hash_value(*key, Seeds[s]) != expected[s]);
       byte ^= 0x80;
     }
-    CHECK(m.insert(0, *key, 42) == M::Result::ok);
-    uint32_t out = 0;
-    CHECK(m.lookup_copy(*key, out) == M::Result::ok && out == 42);
   }
+  CHECK(m.insert(0, *key, 42) == M::Result::ok);
+  uint32_t out = 0;
+  CHECK(m.lookup_copy(*key, out) == M::Result::ok && out == 42);
 }
 
 static void distribution(std::vector<uint64_t>& hashes, unsigned max_bucket){
@@ -55,12 +52,10 @@ static void distribution(std::vector<uint64_t>& hashes, unsigned max_bucket){
 static void sequential_keys(){
   using M = flat_hash_map<uint32_t, uint32_t, 8, 1, 1>;
   for(auto seed : Seeds){
-    M m{};
-    m.init_creator(seed);
-    CHECK(m.hash_for(9) != m.hash_for(1771));
+    CHECK(M::hash_value(uint32_t{9}, seed) != M::hash_value(uint32_t{1771}, seed));
     std::vector<uint64_t> hashes;
     for(uint32_t key = 0; key < 65536; ++key){
-      hashes.push_back(m.hash_for(key));
+      hashes.push_back(M::hash_value(key, seed));
     }
     distribution(hashes, 64);
   }
@@ -85,18 +80,19 @@ static void former_collisions(){
     }
   }
   for(auto seed : Seeds){
-    auto m = std::make_unique<M>();
-    m->init_creator(seed);
     std::vector<uint64_t> hashes;
-    for(uint32_t i = 0; i < keys.size(); ++i){
-      hashes.push_back(m->hash_for(keys[i]));
-      CHECK(m->insert(0, keys[i], i) == M::Result::ok);
+    for(const auto& key : keys){
+      hashes.push_back(M::hash_value(key, seed));
     }
     distribution(hashes, 16);
-    for(uint32_t i = 0; i < keys.size(); ++i){
-      uint32_t value;
-      CHECK(m->lookup_copy(keys[i], value) == M::Result::ok && value == i);
-    }
+  }
+  auto m = std::make_unique<M>();
+  for(uint32_t i = 0; i < keys.size(); ++i){
+    CHECK(m->insert(0, keys[i], i) == M::Result::ok);
+  }
+  for(uint32_t i = 0; i < keys.size(); ++i){
+    uint32_t value;
+    CHECK(m->lookup_copy(keys[i], value) == M::Result::ok && value == i);
   }
 }
 

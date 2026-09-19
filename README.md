@@ -28,12 +28,7 @@ using Map = flat_hash_map<MyKey, MyVal,
   /*BucketCount*/ 2048, /*Capacity*/ 60000, /*MaxThreads*/ 8>;
 
 // One creator, on fresh shared memory, before publishing it to attachers:
-map->init_creator(seed);
-
-// Attachers use the same template instantiation and build/layout:
-if (!map->is_initialized()) {
-  // Not ready. Never re-run init_creator on a live map.
-}
+Map* map = new (shared_memory) Map;
 
 auto r = map->insert(actor, key, value);
 MyVal* p = map->lookup(key);       // nullptr only when absent
@@ -41,6 +36,10 @@ MyVal copy;
 r = map->lookup_copy(key, copy);   // ok / absent
 map->iterate([](const MyKey& k, MyVal& copied_value) {});
 ```
+
+Ordinary objects are ready after default construction (`Map map;`); no separate
+initialization call is needed. The constructor initializes the embedded allocator
+and map metadata.
 
 ## Operations and backend adaptation
 
@@ -89,10 +88,11 @@ consistently or use padding-free keys. Copying key representations with
 
 Hashing uses an in-header, fixed-key-size specialization of
 [rapidhash V3 Nano](https://github.com/Nicoshev/rapidhash/tree/1ae7842f59f25929a338e5a76e3fa350673e48e1).
-The creator precomputes seed-only mixing; the seed participates in hashing the
-key bytes. Short keys use bounded `memcpy` word loads, including packed and
-unaligned keys. The 12/13-byte paths reuse 32-bit words to avoid wide loads
-across freshly stored fields while producing the same upstream hash values.
+The parameterless constructor prepares a fixed seed of zero; the seed
+participates in hashing the key bytes. Short keys use bounded `memcpy` word
+loads, including packed and unaligned keys. The 12/13-byte paths reuse 32-bit
+words to avoid wide loads across freshly stored fields while producing the same
+upstream hash values.
 
 The backend's packed `FiveTuple`, integer-only `RateLimitKey`, and `uint32_t`
 keys work directly. Pointers inside keys or values remain the caller's
@@ -178,7 +178,7 @@ bucket_sequences[BucketCount] even = stable, odd = publication in progress
 writer_locks[BucketCount] one writer per bucket, independent across buckets
 flwb<Entry>              preallocated entries + per-actor allocation/recycling
 spares[MaxThreads]       replacement Entry ID + allocator mapping base per actor
-live_count, prepared hash_seed, initialization marker
+live_count, prepared hash_seed
 
 Entry = { cached_hash, key, value, next_entry_id }
 ```
@@ -227,18 +227,13 @@ independently.
 Read-only participants may use `PROT_READ` mappings; only writers need
 read/write mappings. Different mapping base addresses are supported by the
 map's writer-cache rebasing, with the original upstream `flwb.h`. The creator
-initializes once before publishing readiness; attachers never construct or
-reinitialize the object. The backend owns segment lifetime,
+placement-constructs the map once before publishing it; attachers never construct
+or reinitialize the object. The backend owns segment lifetime,
 layout/build fingerprint validation, and process-death recovery. Lock ownership
 is not recoverable by resetting a lock after a timeout.
 
-`is_initialized()` checks the initialization marker. Participants use the same
-template instantiation and build/layout. Supported targets must have native
-lock-free 8/32/64-bit atomics.
-
-The rapidhash version uses a new initialization marker. Segments created with
-the previous hash must be recreated or migrated before use with this version;
-`is_initialized()` rejects their old marker. Never reinitialize a live segment.
+Participants use the same template instantiation and build/layout. Supported
+targets must have native lock-free 8/32/64-bit atomics.
 
 ## Verification
 
