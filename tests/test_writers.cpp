@@ -69,7 +69,8 @@ static void concurrent_recycling(){
 }
 
 static void writer_remapping(){
-  using M = flat_hash_map<uint32_t, uint32_t, 65, 4>;
+  constexpr uint32_t C = 65;
+  using M = flat_hash_map<uint32_t, uint32_t, C, 4>;
   char path[] = "/tmp/opencode/fhm_writer_views_XXXXXX";
   int fd = mkstemp(path);
   CHECK(fd >= 0);
@@ -90,16 +91,16 @@ static void writer_remapping(){
     return views[current];
   };
   for(uintptr_t actor = 0; actor < 4; ++actor){
-    for(uint32_t key = 0; key < M::max_entries; ++key){
+    for(uint32_t key = 0; key < C; ++key){
       CHECK(activate()->insert(actor, key, key) == M::Result::ok);
     }
-    CHECK(views[current]->size() == M::max_entries);
-    for(uint32_t key = 0; key < M::max_entries; ++key){
+    CHECK(views[current]->size() == C);
+    for(uint32_t key = 0; key < C; ++key){
       CHECK(activate()->replace(actor, key, key + 1) == M::Result::ok);
       uint32_t value;
       CHECK(activate()->lookup_copy(key, value) == M::Result::ok && value == key + 1);
     }
-    for(uint32_t key = 0; key < M::max_entries; ++key){
+    for(uint32_t key = 0; key < C; ++key){
       CHECK(activate()->erase((actor + 1) % 4, key) == M::Result::ok);
     }
     CHECK(views[current]->size() == 0);
@@ -118,12 +119,18 @@ static void idle_caches(){
       for(uint32_t key = 0; key < C; ++key){
         CHECK(m.insert(actor, key, key) == M::Result::ok);
       }
-      CHECK(m.size() == C);
-      CHECK(m.insert(actor, C, 0) == M::Result::full);
-      for(uint32_t key = 0; key < C; ++key){
+      // Capacity is a guaranteed minimum; insert until safe consume reports full.
+      uint32_t n = C;
+      while(n < M::slot_capacity() && m.insert(actor, n, n) == M::Result::ok){
+        ++n;
+      }
+      CHECK(n < M::slot_capacity());
+      CHECK(m.size() == n);
+      CHECK(m.insert(actor, n, 0) == M::Result::full);
+      for(uint32_t key = 0; key < n; ++key){
         CHECK(m.replace(actor, key, key + 1) == M::Result::ok);
       }
-      for(uint32_t key = 0; key < C; ++key){
+      for(uint32_t key = 0; key < n; ++key){
         CHECK(m.erase((actor + round + 1) % T, key) == M::Result::ok);
       }
       CHECK(m.size() == 0);

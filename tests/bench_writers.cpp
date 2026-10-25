@@ -115,7 +115,10 @@ static void allocator_bench(const char* name, unsigned threads){
             ++stats.retries;
           }
         }else{
-          id = pool->consume_unsafe(ti);
+          id = pool->consume(ti);
+          if(id == Pool::invalid){
+            std::abort();
+          }
         }
         stats.checksum += id;
       }
@@ -125,7 +128,7 @@ static void allocator_bench(const char* name, unsigned threads){
             ++stats.retries;
           }
         }else{
-          pool->produce_unsafe(ti, id);
+          pool->produce(ti, id);
         }
       }
     }
@@ -224,7 +227,7 @@ int main(int argc, char** argv){
     map_benches<Key13>();
   }else{
     for(unsigned threads : {1u, 4u, 8u}){
-      using Pool = flwb_t<uint32_t, MaxThreads, 8192, 4>;
+      using Pool = flwb_t<uint32_t, MaxThreads, 8192, flwb_settings_t{.block_total_divisor = 4}>;
       allocator_bench<Pool, 1>("flwb cached", threads);
       allocator_bench<CasPool, 1>("CAS stack pairs", threads);
       allocator_bench<Pool, 1024>("flwb burst", threads);

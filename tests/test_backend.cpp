@@ -43,23 +43,29 @@ static void capacity_test(){
       for(int k = 0; k < (int)C; ++k){
         CHECK(m.insert(actor, k, k) == M::Result::ok);
       }
-      CHECK(m.size() == C);
-      CHECK(m.insert(actor, (int)C, 0) == M::Result::full);
+      // Capacity is a guaranteed minimum; insert until safe consume reports full.
+      int n = (int)C;
+      while((uintptr_t)n < M::slot_capacity() && m.insert(actor, n, n) == M::Result::ok){
+        ++n;
+      }
+      CHECK((uintptr_t)n < M::slot_capacity());
+      CHECK(m.size() == (uint64_t)n);
+      CHECK(m.insert(actor, n, 0) == M::Result::full);
       CHECK(m.insert(actor, 0, 123) == M::Result::exists);
-      CHECK(m.replace(actor, (int)C, 123) == M::Result::absent);
+      CHECK(m.replace(actor, n, 123) == M::Result::absent);
       bool inserted = true;
-      CHECK(m.upsert(actor, (int)C, 123, &inserted) == M::Result::full);
+      CHECK(m.upsert(actor, n, 123, &inserted) == M::Result::full);
       CHECK(inserted);
       for(int pass = 0; pass < 4; ++pass){
-        for(int k = 0; k < (int)C; ++k){
+        for(int k = 0; k < n; ++k){
           CHECK(m.replace(actor, k, k + pass) == M::Result::ok);
           CHECK(*m.lookup(k) == k + pass);
           CHECK(m.upsert(actor, k, k + pass + 1, &inserted) == M::Result::ok);
           CHECK(!inserted);
         }
       }
-      CHECK(m.size() == C);
-      for(int k = 0; k < (int)C; ++k){
+      CHECK(m.size() == (uint64_t)n);
+      for(int k = 0; k < n; ++k){
         CHECK(m.erase((actor + 1) % T, k) == M::Result::ok);
       }
       CHECK(m.size() == 0);

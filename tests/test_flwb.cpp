@@ -11,29 +11,54 @@ static std::atomic<int> failures{0};
 constexpr uintptr_t TN = 4;
 constexpr uintptr_t CAP = 20000;
 constexpr uintptr_t DIV = 4;
-using F = flwb_t<uint64_t, TN, CAP, DIV>;
+using F = flwb_t<uint64_t, TN, CAP, flwb_settings_t{.block_total_divisor = DIV}>;
 alignas(F) static unsigned char backing[sizeof(F)];
 
 template <uintptr_t C, uintptr_t T, uintptr_t D>
 static void idle_cache_capacity(){
-  using Pool = flwb_t<uint64_t, T, C, D>;
+  using Pool = flwb_t<uint64_t, T, C, flwb_settings_t{.block_total_divisor = D}>;
   Pool pool;
   // Fill both caches of every other actor, with no outstanding allocations.
   for(uintptr_t actor = 1; actor < T; ++actor){
     for(uintptr_t i = 0; i < Pool::data_per_block; ++i){
-      auto id = pool.consume_unsafe(0);
-      pool.produce_unsafe(actor, id);
+      auto id = pool.consume(0);
+      CHECK(id != Pool::invalid);
+      pool.produce(actor, id);
     }
   }
   bool seen[Pool::data_amount]{};
   for(uintptr_t i = 0; i < C; ++i){
-    auto id = pool.consume_unsafe(0);
+    auto id = pool.consume(0);
     CHECK(id < Pool::data_amount);
     if(id < Pool::data_amount){
       CHECK(!seen[id]);
       seen[id] = true;
     }
   }
+  // Safe consume reports exhaustion instead of spinning.
+  uint32_t last = Pool::invalid;
+  uintptr_t extra = 0;
+  for(; extra <= Pool::data_amount; ++extra){
+    auto id = pool.consume(0);
+    if(id == Pool::invalid){
+      break;
+    }
+    CHECK(id < Pool::data_amount && !seen[id]);
+    if(id < Pool::data_amount){
+      seen[id] = true;
+    }
+    last = id;
+  }
+  CHECK(extra <= Pool::data_amount - C);
+  if(last == Pool::invalid){
+    last = 0;
+    while(!seen[last]){
+      ++last;
+    }
+  }
+  pool.produce(0, last);
+  CHECK(pool.consume(0) == last);
+  CHECK(pool.consume(0) == Pool::invalid);
 }
 
 int main(){
@@ -49,11 +74,15 @@ int main(){
     (unsigned long long)F::data_per_block, (unsigned long long)F::data_amount);
 
   static uint32_t ids[F::data_amount];
-  constexpr uintptr_t n = F::data_amount - (TN - 1) * F::data_per_block;
-  for(uintptr_t i = 0; i < n; ++i){
-    ids[i] = f->consume_unsafe(0);
+  uintptr_t n = 0;
+  while(n < F::data_amount){
+    uint32_t id = f->consume(0);
+    if(id == F::invalid){
+      break;
+    }
+    ids[n++] = id;
   }
-  CHECK(n > 0);
+  CHECK(n >= CAP && n < F::data_amount);
   static unsigned char seen[F::data_amount];
   for(uintptr_t i = 0; i < n; ++i){
     CHECK(ids[i] < F::data_amount);
@@ -61,15 +90,16 @@ int main(){
     seen[ids[i]] = 1;
     f->datas[ids[i]] = (uint64_t)ids[i] * 3 + 1;
   }
-  // Upstream consume is unbounded; other actors retain their initial blocks.
+  // Other actors retain their initial blocks.
   for(uintptr_t i = 0; i < n; ++i){
     CHECK(f->datas[ids[i]] == (uint64_t)ids[i] * 3 + 1);
-    f->produce_unsafe(0, ids[i]);
+    f->produce(0, ids[i]);
   }
   for(uintptr_t i = 0; i < n; ++i){
-    uint32_t x = f->consume_unsafe(1);
+    uint32_t x = f->consume(1);
+    CHECK(x < F::data_amount);
     f->datas[x] = x;
-    f->produce_unsafe(1, x);
+    f->produce(1, x);
   }
 
   std::atomic<uint64_t> ok{0};
@@ -80,7 +110,7 @@ int main(){
       uint32_t batch[2 * F::data_per_block + 1];
       for(int k = 0; k < 100; ++k){
         for(auto& x : batch){
-          x = f->consume_unsafe(t);
+          x = f->consume(t);
           CHECK(x < F::data_amount);
           CHECK(!owned[x].exchange(true));
           f->datas[x] = t;
@@ -88,7 +118,7 @@ int main(){
         for(auto x : batch){
           CHECK(f->datas[x] == t);
           CHECK(owned[x].exchange(false));
-          f->produce_unsafe(t, x);
+          f->produce(t, x);
           ++ok;
         }
       }

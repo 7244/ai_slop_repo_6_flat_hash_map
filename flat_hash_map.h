@@ -33,7 +33,6 @@ struct flat_hash_map{
   static_assert(__atomic_always_lock_free(sizeof(uint64_t), nullptr));
 
   static constexpr uint32_t EMPTY = UINT32_MAX;
-  static constexpr uintptr_t max_entries = Capacity;
 
   enum class Result : uint8_t{
     ok,
@@ -51,8 +50,9 @@ struct flat_hash_map{
     uint32_t next;
   };
 
-  using storage_t = flwb_t<Entry, MaxThreads, Capacity + MaxThreads, BlockDivisor>;
-  static_assert(storage_t::data_amount < (uintptr_t)EMPTY);
+  using storage_t = flwb_t<Entry, MaxThreads, Capacity + MaxThreads,
+    flwb_settings_t{.block_total_divisor = BlockDivisor, .implement_safe_consume = true}>;
+  static_assert(storage_t::invalid == EMPTY);
 
   storage_t flwb;
   uint32_t bucket_heads[BucketCount];
@@ -277,7 +277,7 @@ struct flat_hash_map{
   // A failed/changed walk is retried, never reported as a missing key.
   bool find_read(uint32_t b, uint64_t h, const K& key, uint64_t sequence, uint32_t& id) const noexcept{
     id = __atomic_load_n(&bucket_heads[b], __ATOMIC_ACQUIRE);
-    for(uintptr_t steps = 0; id != EMPTY && steps < Capacity; ++steps){
+    for(uintptr_t steps = 0; id != EMPTY && steps < storage_t::data_amount; ++steps){
       if(!read_valid(b, sequence)){
         return false;
       }
@@ -379,17 +379,12 @@ struct flat_hash_map{
   }
 
   Result allocate_entry(uintptr_t ti, uint32_t& id) noexcept{
-    uint64_t count = __atomic_load_n(&live_count, __ATOMIC_RELAXED);
-    for(;;){
-      if(count == Capacity){
-        return Result::full;
-      }
-      if(__atomic_compare_exchange_n(&live_count, &count, count + 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)){
-        break;
-      }
-    }
     bind_writer(ti);
-    id = flwb.consume_unsafe(ti);
+    id = flwb.consume(ti);
+    if(id == storage_t::invalid){
+      return Result::full;
+    }
+    __atomic_fetch_add(&live_count, 1, __ATOMIC_RELAXED);
     return Result::ok;
   }
 
@@ -469,7 +464,7 @@ struct flat_hash_map{
         __atomic_store_n(&flwb.datas[prev].next, flwb.datas[id].next, __ATOMIC_RELEASE);
       }
     }
-    flwb.produce_unsafe(ti, id);
+    flwb.produce(ti, id);
     __atomic_fetch_sub(&live_count, 1, __ATOMIC_RELAXED);
     return Result::ok;
   }
@@ -499,7 +494,7 @@ struct flat_hash_map{
 
   template <typename Fn>
   void iterate(Fn&& fn) const{
-    uintptr_t budget = Capacity;
+    uintptr_t budget = storage_t::data_amount;
     for(uint32_t b = 0; b < BucketCount && budget; ++b){
       K previous;
       const K* previous_ptr = nullptr;
@@ -544,7 +539,7 @@ struct flat_hash_map{
     }
     for(uintptr_t i = 0; i < MaxThreads; ++i){
       spares[i].blocks_base = reinterpret_cast<uintptr_t>(&flwb.blocks);
-      spares[i].id = flwb.consume_unsafe(i);
+      spares[i].id = flwb.consume(i);
     }
     live_count = 0;
     hash_seed = prepare_hash_seed(0);

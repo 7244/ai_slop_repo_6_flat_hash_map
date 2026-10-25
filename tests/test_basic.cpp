@@ -28,7 +28,8 @@ alignas(Map2) static unsigned char backing2[sizeof(Map2)];
 using MapArr = flat_hash_map<int[4], int, 1024, 4>;
 alignas(MapArr) static unsigned char backing3[sizeof(MapArr)];
 
-using MapSmall = flat_hash_map<int, int, 512, 2>;
+static constexpr uintptr_t SmallCapacity = 512;
+using MapSmall = flat_hash_map<int, int, SmallCapacity, 2>;
 
 int main(){
   std::memset(backing, 0xa5, sizeof(backing));
@@ -114,7 +115,7 @@ int main(){
     }
   }
   CHECK(r == MapSmall::Result::full);
-  CHECK(live == MapSmall::max_entries);
+  CHECK(live >= SmallCapacity && live <= MapSmall::slot_capacity());
   std::printf("small: live=%llu cap=%llu\n", (unsigned long long)live, (unsigned long long)MapSmall::slot_capacity());
   for(uintptr_t i = 0; i < 100; ++i){
     CHECK(ms->erase(0, (int)(1000000 + i)) == MapSmall::Result::ok);
