@@ -62,7 +62,6 @@ struct flat_hash_map{
     uintptr_t blocks_base;
     uint32_t id;
   }spares[MaxThreads];
-  alignas(storage_t) uint64_t live_count;
   alignas(storage_t) uint64_t hash_seed;
 
   static constexpr uint64_t hash_secret[3] = {
@@ -351,7 +350,6 @@ struct flat_hash_map{
     if(id == storage_t::invalid){
       return Result::full;
     }
-    __atomic_fetch_add(&live_count, 1, __ATOMIC_RELAXED);
     return Result::ok;
   }
 
@@ -432,7 +430,6 @@ struct flat_hash_map{
       }
     }
     flwb.produce(ti, id);
-    __atomic_fetch_sub(&live_count, 1, __ATOMIC_RELAXED);
     return Result::ok;
   }
 
@@ -479,9 +476,6 @@ struct flat_hash_map{
     }
   }
 
-  uint64_t size() const noexcept{
-    return __atomic_load_n(&live_count, __ATOMIC_RELAXED);
-  }
   static constexpr uintptr_t slot_capacity() noexcept{
     return storage_t::data_amount;
   }
@@ -508,7 +502,6 @@ struct flat_hash_map{
       spares[i].blocks_base = reinterpret_cast<uintptr_t>(&flwb.blocks);
       spares[i].id = flwb.consume(i);
     }
-    live_count = 0;
     hash_seed = prepare_hash_seed(0);
   }
 };
