@@ -69,20 +69,9 @@ struct flat_hash_map{
     0x2d358dccaa6c78a5ULL, 0x8bb84b93962eacc9ULL, 0x4b33a62ed433d4a3ULL
   };
   static constexpr void hash_multiply(uint64_t& a, uint64_t& b) noexcept{
-#if defined(__SIZEOF_INT128__)
     __uint128_t product = (__uint128_t)a * b;
     a = (uint64_t)product;
     b = (uint64_t)(product >> 64);
-#else
-    uint64_t hh = (a >> 32) * (b >> 32);
-    uint64_t hl = (a >> 32) * (uint32_t)b;
-    uint64_t lh = (uint32_t)a * (b >> 32);
-    uint64_t ll = (uint64_t)(uint32_t)a * (uint32_t)b;
-    uint64_t mid = ll + (hl << 32);
-    uint64_t carry = mid < ll;
-    a = mid + (lh << 32);
-    b = hh + (hl >> 32) + (lh >> 32) + carry + (a < mid);
-#endif
   }
   static constexpr uint64_t hash_mix64(uint64_t a, uint64_t b) noexcept{
     hash_multiply(a, b);
