@@ -248,7 +248,8 @@ layout/build fingerprint validation, and process-death recovery. Lock ownership
 is not recoverable by resetting a lock after a timeout.
 
 Participants use the same template instantiation and build/layout. Supported
-targets must have native lock-free 8/32/64-bit atomics.
+targets must have native lock-free 8/32/64-bit atomics and `__uint128_t`
+(64-bit GCC/Clang targets).
 
 ## Verification
 
