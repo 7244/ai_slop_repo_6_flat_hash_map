@@ -6,6 +6,13 @@
 
 #define CHECK(c) do{ if(!(c)){ std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); std::abort(); } }while(0)
 
+template <typename M>
+static uint64_t count(const M& m){
+  uint64_t n = 0;
+  m.iterate([&](const auto&, const auto&){ ++n; });
+  return n;
+}
+
 struct Value{
   uint64_t key;
   uint64_t sequence;
@@ -94,7 +101,7 @@ static void churn(){
     t.join();
   }
   CHECK(reads.load() > 0);
-  CHECK(m.size() == C);
+  CHECK(count(m) == C);
   // Capacity is a guaranteed minimum; insert until safe consume reports full.
   uint64_t extra = 0;
   while(extra < M::slot_capacity() && m.insert(0, 1000 + extra, {1000 + extra, 0, UINT64_MAX}) == M::Result::ok){
@@ -107,7 +114,7 @@ static void churn(){
     CHECK(k == v.key && v.inverse == ~v.sequence);
     ++visited;
   });
-  CHECK(visited == C + extra && m.size() == visited);
+  CHECK(visited == C + extra);
   for(uint64_t k = 0; k < C; ++k){
     CHECK(m.erase(0, k) == M::Result::ok);
   }
@@ -148,14 +155,14 @@ static void concurrent_capacity(){
   for(auto& t : writers){
     t.join();
   }
-  CHECK(inserted >= C && m.size() == inserted);
+  CHECK(inserted >= C && count(m) == inserted);
   unsigned visited = 0;
   m.iterate([&](const int& k, int& v){
     CHECK(k == v);
     CHECK(m.erase(0, k) == M::Result::ok);
     ++visited;
   });
-  CHECK(visited == inserted && m.size() == 0);
+  CHECK(visited == inserted && count(m) == 0);
 }
 
 int main(){

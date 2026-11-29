@@ -141,12 +141,11 @@ int main(){
   rd[1].join();
 
   // 40000 inserted + 1 race key, 20000 evens erased
-  CHECK(m->size() == (uint64_t)(TN * (PER / 2) + 1));
   uint64_t cnt = 0;
   long long ksum = 0;
   long long vsum = 0;
   m->iterate([&](const int& k, int& v){ ++cnt; ksum += k; vsum += v; });
-  CHECK(cnt == m->size());
+  CHECK(cnt == (uint64_t)(TN * (PER / 2) + 1));
   long long exp_k = 0;
   long long exp_v = 0;
   for(uintptr_t t = 0; t < TN; ++t){

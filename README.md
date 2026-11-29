@@ -71,11 +71,11 @@ and map metadata.
   absent.
 - `iterate(callback)`: weakly consistent enumeration of **copies**, with at
   most `slot_capacity()` callbacks.
-- `size()`: exact when quiescent; concurrent insertions and deletions may be
-  counted shortly after publication/unlink. `Capacity` is the guaranteed
-  minimum number of live entries; inserts can succeed beyond it until
-  the allocator reports exhaustion. `slot_capacity()` is the physical slot
-  count, including allocator overhead and replacement reserves.
+- `slot_capacity()`: the physical slot count, including allocator overhead and
+  replacement reserves. `Capacity` is the guaranteed minimum number of live
+  entries; inserts can succeed beyond it until the allocator reports exhaustion.
+  The map keeps no element count; callers needing one can count via `iterate`
+  when quiescent or track it themselves.
 
 Results are `ok / exists / absent / full / contention / invalid`.
 `error_number(result)` maps these to `0 / EEXIST / ENOENT / E2BIG / EAGAIN /
@@ -199,7 +199,7 @@ bucket_sequences[BucketCount] even = stable, odd = publication in progress
 writer_locks[BucketCount] one writer per bucket, independent across buckets
 flwb<Entry>              preallocated entries + per-actor allocation/recycling
 spares[MaxThreads]       replacement Entry ID + allocator mapping base per actor
-live_count, prepared hash_seed
+prepared hash_seed
 
 Entry = { cached_hash, key, value, next_entry_id }
 ```
@@ -215,12 +215,12 @@ access to the old mapping and no reader registration or reader writes.
 
 - An insert consumes an ID from `flwb` under the bucket lock. If upstream safe
   consume returns `flwb_t::invalid`, the insert reports `full` without changing
-  the map; otherwise it publishes the entry and increments the live count.
+  the map; otherwise it publishes the entry.
 - Replacement initializes the actor's spare, publishes it in the old entry's
-  position, and makes the old ID that actor's new spare. It neither allocates
-  nor changes the live count, so full-capacity replacement keeps working.
+  position, and makes the old ID that actor's new spare. It does not
+  allocate, so full-capacity replacement keeps working.
 - Deletion unlinks the entry, restores an even bucket sequence, returns its ID
-  with `produce`, then decrements the live count. No reader must finish
+  with `produce`. No reader must finish
   before the entry is recycled. A required block exchange can spin after unlink;
   readers can already traverse the updated bucket during that exchange.
 - IDs are never dropped, and there is no retirement queue.

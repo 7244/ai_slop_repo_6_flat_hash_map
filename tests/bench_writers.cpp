@@ -13,6 +13,13 @@
 static constexpr unsigned MaxThreads = 8;
 static constexpr unsigned Iterations = 200000;
 
+template <typename M>
+static uint64_t count(const M& m){
+  uint64_t n = 0;
+  m.iterate([&](const auto&, const auto&){ ++n; });
+  return n;
+}
+
 struct alignas(64) Stats{
   uint64_t retries = 0;
   uint64_t checksum = 0;
@@ -201,7 +208,7 @@ static void map_bench(bool churn, unsigned threads){
       }
       stats.checksum = Iterations;
     });
-  if(map->size() != threads * 1024){
+  if(count(*map) != threads * 1024){
     std::abort();
   }
 }

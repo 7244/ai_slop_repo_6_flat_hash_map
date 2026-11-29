@@ -181,14 +181,10 @@ int main(int argc, char** argv){
     std::printf("race_ok=%u\n", race);
     ++failures;
   }
-  if(m->size() != (uint64_t)(TN * PER + 1)){
-    std::printf("size=%llu\n", (unsigned long long)m->size());
-    ++failures;
-  }
   uint64_t cnt = 0;
   m->iterate([&](const int&, int&){ ++cnt; });
-  if(cnt != m->size()){
-    std::printf("iter=%llu size=%llu\n", (unsigned long long)cnt, (unsigned long long)m->size());
+  if(cnt != (uint64_t)(TN * PER + 1)){
+    std::printf("iter=%llu\n", (unsigned long long)cnt);
     ++failures;
   }
   for(uintptr_t i = 0; i < TN; ++i){

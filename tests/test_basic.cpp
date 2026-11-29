@@ -10,6 +10,13 @@
 static int failures = 0;
 #define CHECK(c) do{ if(!(c)){ std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } }while(0)
 
+template <typename M>
+static uint64_t count(const M& m){
+  uint64_t n = 0;
+  m.iterate([&](const auto&, const auto&){ ++n; });
+  return n;
+}
+
 using Map = flat_hash_map<int, int, 4096, 4>;
 alignas(Map) static unsigned char backing[sizeof(Map)];
 
@@ -34,7 +41,7 @@ using MapSmall = flat_hash_map<int, int, SmallCapacity, 2>;
 int main(){
   std::memset(backing, 0xa5, sizeof(backing));
   Map* m = new (backing) Map;
-  CHECK(m->size() == 0);
+  CHECK(count(*m) == 0);
   CHECK(m->lookup(0) == nullptr);
   int empty_copy = -1;
   CHECK(m->lookup_copy(0, empty_copy) == Map::Result::absent && empty_copy == -1);
@@ -43,7 +50,7 @@ int main(){
   for(int i = 1; i <= 1000; ++i){
     CHECK(m->insert(0, i, i * 10) == Map::Result::ok);
   }
-  CHECK(m->size() == 1000);
+  CHECK(count(*m) == 1000);
   for(int i = 1; i <= 1000; ++i){
     int* v = m->lookup(i);
     CHECK(v && *v == i * 10);
@@ -67,7 +74,7 @@ int main(){
   CHECK(m->erase(0, 2001) == Map::Result::ok);
   CHECK(m->lookup(2001) == nullptr);
   CHECK(m->erase(0, 2001) == Map::Result::absent);
-  CHECK(m->size() == 1000);
+  CHECK(count(*m) == 1000);
 
   uint64_t cnt = 0;
   long long sum = 0;
@@ -123,7 +130,7 @@ int main(){
   for(uintptr_t i = 0; i < 100; ++i){
     CHECK(ms->insert(0, (int)(2000000 + i), (int)i) == MapSmall::Result::ok);
   }
-  CHECK(ms->size() == live);
+  CHECK(count(*ms) == live);
 
   // two mappings of one segment at different addresses (cross-mapping check)
   char path[] = "/tmp/opencode/fhm_views_XXXXXX";

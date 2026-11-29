@@ -8,6 +8,13 @@
 
 #define CHECK(c) do{ if(!(c)){ std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); std::abort(); } }while(0)
 
+template <typename M>
+static uint64_t count(const M& m){
+  uint64_t n = 0;
+  m.iterate([&](const auto&, const auto&){ ++n; });
+  return n;
+}
+
 static void independent_buckets(){
   using M = flat_hash_map<uint32_t, uint32_t, 64, 2>;
   M m{};
@@ -26,7 +33,7 @@ static void independent_buckets(){
   CHECK(*m.lookup(a) == 10 && *m.lookup(b) == 21);
   CHECK(m.erase(1, b) == M::Result::ok);
   M::unlock(m.writer_locks[bucket]);
-  CHECK(m.size() == 1);
+  CHECK(count(m) == 1);
 }
 
 template <uintptr_t C, uintptr_t T, uintptr_t D>
@@ -52,13 +59,13 @@ static void concurrent_recycling(){
           retry([&]{ return m.insert(ti, key, key); });
         }
         phase.arrive_and_wait();
-        CHECK(m.size() == C);
+        CHECK(count(m) == C);
         phase.arrive_and_wait();
         for(uint32_t key = (ti + round + 1) % T; key < C; key += T){
           retry([&]{ return m.erase(ti, key); });
         }
         phase.arrive_and_wait();
-        CHECK(m.size() == 0);
+        CHECK(count(m) == 0);
         phase.arrive_and_wait();
       }
     });
@@ -94,7 +101,7 @@ static void writer_remapping(){
     for(uint32_t key = 0; key < C; ++key){
       CHECK(activate()->insert(actor, key, key) == M::Result::ok);
     }
-    CHECK(views[current]->size() == C);
+    CHECK(count(*views[current]) == C);
     for(uint32_t key = 0; key < C; ++key){
       CHECK(activate()->replace(actor, key, key + 1) == M::Result::ok);
       uint32_t value;
@@ -103,7 +110,7 @@ static void writer_remapping(){
     for(uint32_t key = 0; key < C; ++key){
       CHECK(activate()->erase((actor + 1) % 4, key) == M::Result::ok);
     }
-    CHECK(views[current]->size() == 0);
+    CHECK(count(*views[current]) == 0);
   }
   for(auto view : views){
     CHECK(munmap(view, sizeof(M)) == 0);
@@ -125,7 +132,7 @@ static void idle_caches(){
         ++n;
       }
       CHECK(n < M::slot_capacity());
-      CHECK(m.size() == n);
+      CHECK(count(m) == n);
       CHECK(m.insert(actor, n, 0) == M::Result::full);
       for(uint32_t key = 0; key < n; ++key){
         CHECK(m.replace(actor, key, key + 1) == M::Result::ok);
@@ -133,7 +140,7 @@ static void idle_caches(){
       for(uint32_t key = 0; key < n; ++key){
         CHECK(m.erase((actor + round + 1) % T, key) == M::Result::ok);
       }
-      CHECK(m.size() == 0);
+      CHECK(count(m) == 0);
     }
   }
 }

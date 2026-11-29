@@ -6,6 +6,13 @@
 
 #define CHECK(c) do{ if(!(c)){ std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); std::abort(); } }while(0)
 
+template <typename M>
+static uint64_t count(const M& m){
+  uint64_t n = 0;
+  m.iterate([&](const auto&, const auto&){ ++n; });
+  return n;
+}
+
 // The backend's three hash-map key/value layouts, independent of BPF headers.
 struct __attribute__((packed)) FiveTuple{
   uint32_t srcip;
@@ -49,7 +56,7 @@ static void capacity_test(){
         ++n;
       }
       CHECK((uintptr_t)n < M::slot_capacity());
-      CHECK(m.size() == (uint64_t)n);
+      CHECK(count(m) == (uint64_t)n);
       CHECK(m.insert(actor, n, 0) == M::Result::full);
       CHECK(m.insert(actor, 0, 123) == M::Result::exists);
       CHECK(m.replace(actor, n, 123) == M::Result::absent);
@@ -64,11 +71,11 @@ static void capacity_test(){
           CHECK(!inserted);
         }
       }
-      CHECK(m.size() == (uint64_t)n);
+      CHECK(count(m) == (uint64_t)n);
       for(int k = 0; k < n; ++k){
         CHECK(m.erase((actor + 1) % T, k) == M::Result::ok);
       }
-      CHECK(m.size() == 0);
+      CHECK(count(m) == 0);
     }
   }
 }
@@ -88,7 +95,7 @@ static void collisions_and_contention(){
   }
   CHECK(m.insert(0, 1, 10) == M::Result::ok);
   CHECK(m.replace(0, 1, 11) == M::Result::ok);
-  CHECK(m.size() == 1);
+  CHECK(count(m) == 1);
   CHECK(m.insert(0, 2, 20) == M::Result::ok);
   CHECK(*m.lookup(1) == 11);
 
@@ -98,7 +105,7 @@ static void collisions_and_contention(){
   CHECK(m.erase(0, 1) == M::Result::contention);
   M::unlock(m.writer_locks[0]);
   CHECK(*m.lookup(1) == 11);
-  CHECK(m.size() == 2);
+  CHECK(count(m) == 2);
 
   // Callbacks run on copies outside locks and may reenter or throw.
   unsigned visited = 0;
@@ -109,7 +116,7 @@ static void collisions_and_contention(){
     CHECK(m.erase(0, k) == M::Result::ok);
     ++visited;
   });
-  CHECK(visited == 2 && m.size() == 0);
+  CHECK(visited == 2 && count(m) == 0);
   CHECK(m.insert(0, 3, 30) == M::Result::ok);
   try{
     m.iterate([](const int&, int&){ throw std::runtime_error("callback"); });
