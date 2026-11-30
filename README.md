@@ -127,19 +127,21 @@ Keys stored in the map are immutable while published.
 `lookup`, `lookup_copy`, and iteration acquire **no locks** and perform **no
 writes to shared memory**. They optimistically traverse atomic bucket heads,
 hashes, key bytes, and links, accepting a result only when the bucket's 64-bit
-mutation counter is the same even number before and after the read. A changed
+mutation counter is unchanged between the start and end of the read. A changed
 counter or a walk exceeding `slot_capacity()` steps causes a retry, never
 a false miss. Only writers acquire bucket locks or use the allocator.
 
-Writers initialize the unpublished entry before setting the bucket sequence odd,
-then publish its index and restore an even sequence. Deletion brackets the
-unlink with the same counter changes and immediately returns the old index to
-the deleting actor's allocator cache. Readers can retry indefinitely under
-continuous writes or wait for a paused writer's odd sequence; this is lockless
-optimistic reading, not a wait-free or formal lock-free progress guarantee.
-Merely holding a writer lock without starting publication does not stop readers.
-As with any finite sequence counter, a read must not span a complete wrap
-(2^63 bucket mutations).
+Each write makes exactly one shared link store. Insert and replace fully
+initialize the unpublished entry, then publish its index with one link store;
+deletion unlinks with one link store. After that store the writer increments
+the bucket counter once, before the old slot can be recycled (the replacing
+actor's next spare use, or `produce` for deletion). A reader therefore sees the
+bucket either before or after the link store, both valid chains, and never
+waits for a writer, including a paused one. Readers can retry indefinitely
+under continuous writes; this is lockless optimistic reading, not a wait-free
+or formal lock-free progress guarantee. Holding a writer lock does not stop
+readers. As with any finite sequence counter, a read must not span a complete
+wrap (2^64 bucket mutations).
 
 Every shared metadata write uses release ordering, and optimistic metadata
 reads use acquire ordering. Key/value copies use whole-object atomic stores and
@@ -147,9 +149,8 @@ loads for native lock-free 1/2/4/8-byte types whose alignment is at least their
 size, including scalar wrappers and fixed arrays meeting those requirements.
 Other types use bytewise atomic copies. Key comparison uses the same access
 width as key publication. Release-publishing an index makes the initialized
-entry visible. A reader observing a changed link also observes the preceding
-odd-sequence store, causing its old snapshot to fail validation. Reading the
-completed even sequence first makes preceding publication visible.
+entry visible. Reading a counter value first makes the publication that
+preceded its increment visible.
 
 For reuse, the old unlink precedes new slot initialization through `flwb`'s
 block exchange or the actor's exclusive ownership of its cache/spare. A reader
@@ -195,7 +196,7 @@ quadratic, so size the bucket array for the workload.
 
 ```text
 bucket_heads[BucketCount] -> Entry IDs
-bucket_sequences[BucketCount] even = stable, odd = publication in progress
+bucket_sequences[BucketCount] mutation counter, +1 per completed write
 writer_locks[BucketCount] one writer per bucket, independent across buckets
 flwb<Entry>              preallocated entries + per-actor allocation/recycling
 spares[MaxThreads]       replacement Entry ID + allocator mapping base per actor
@@ -219,7 +220,7 @@ access to the old mapping and no reader registration or reader writes.
 - Replacement initializes the actor's spare, publishes it in the old entry's
   position, and makes the old ID that actor's new spare. It does not
   allocate, so full-capacity replacement keeps working.
-- Deletion unlinks the entry, restores an even bucket sequence, returns its ID
+- Deletion unlinks the entry, increments the bucket counter, returns its ID
   with `produce`. No reader must finish
   before the entry is recycled. A required block exchange can spin after unlink;
   readers can already traverse the updated bucket during that exchange.
