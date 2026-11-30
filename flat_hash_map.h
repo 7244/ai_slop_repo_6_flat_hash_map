@@ -165,13 +165,6 @@ struct flat_hash_map{
   static void unlock(uint32_t& word) noexcept{
     __atomic_store_n(&word, 0, __ATOMIC_RELEASE);
   }
-  static void spin_pause() noexcept{
-#if defined(__i386__) || defined(__x86_64__)
-    __builtin_ia32_pause();
-#elif defined(__aarch64__)
-    __asm__ volatile("yield");
-#endif
-  }
   struct LockGuard{
     uint32_t& word;
     explicit LockGuard(uint32_t& w) noexcept : word(w){}
@@ -180,26 +173,6 @@ struct flat_hash_map{
     LockGuard& operator=(const LockGuard&) = delete;
   };
 
-  struct WriteGuard{
-    uint64_t& word;
-    uint64_t before;
-    explicit WriteGuard(uint64_t& w) noexcept : word(w), before(__atomic_load_n(&w, __ATOMIC_RELAXED)){
-      __atomic_store_n(&word, before + 1, __ATOMIC_RELEASE);
-    }
-    ~WriteGuard(){ __atomic_store_n(&word, before + 2, __ATOMIC_RELEASE); }
-    WriteGuard(const WriteGuard&) = delete;
-    WriteGuard& operator=(const WriteGuard&) = delete;
-  };
-
-  uint64_t read_begin(uint32_t b) const noexcept{
-    for(;;){
-      uint64_t sequence = __atomic_load_n(&bucket_sequences[b], __ATOMIC_ACQUIRE);
-      if(!(sequence & 1)){
-        return sequence;
-      }
-      spin_pause();
-    }
-  }
   bool read_valid(uint32_t b, uint64_t sequence) const noexcept{
     return __atomic_load_n(&bucket_sequences[b], __ATOMIC_ACQUIRE) == sequence;
   }
@@ -281,7 +254,7 @@ struct flat_hash_map{
     uint64_t h = hash_for(key);
     uint32_t b = bucket_of(h);
     for(;;){
-      uint64_t sequence = read_begin(b);
+      uint64_t sequence = __atomic_load_n(&bucket_sequences[b], __ATOMIC_ACQUIRE);
       uint32_t id;
       if(!find_read(b, h, key, sequence, id) || !read_valid(b, sequence)){
         continue;
@@ -296,7 +269,7 @@ struct flat_hash_map{
     uint64_t h = hash_for(key);
     uint32_t b = bucket_of(h);
     for(;;){
-      uint64_t sequence = read_begin(b);
+      uint64_t sequence = __atomic_load_n(&bucket_sequences[b], __ATOMIC_ACQUIRE);
       uint32_t id;
       if(!find_read(b, h, key, sequence, id)){
         continue;
@@ -389,12 +362,12 @@ struct flat_hash_map{
     store_shared(ne.key, key);
     store_shared(ne.value, value);
     __atomic_store_n(&ne.next, id == EMPTY ? bucket_heads[b] : flwb.datas[id].next, __ATOMIC_RELEASE);
-    WriteGuard write_guard(bucket_sequences[b]);
     if(id == EMPTY || prev == EMPTY){
       __atomic_store_n(&bucket_heads[b], nid, __ATOMIC_RELEASE);
     }else{
       __atomic_store_n(&flwb.datas[prev].next, nid, __ATOMIC_RELEASE);
     }
+    __atomic_store_n(&bucket_sequences[b], __atomic_load_n(&bucket_sequences[b], __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
     if(id != EMPTY){
       spares[ti].id = id;
     }
@@ -421,21 +394,19 @@ struct flat_hash_map{
       return Result::absent;
     }
     bind_writer(ti);
-    {
-      WriteGuard write_guard(bucket_sequences[b]);
-      if(prev == EMPTY){
-        __atomic_store_n(&bucket_heads[b], flwb.datas[id].next, __ATOMIC_RELEASE);
-      }else{
-        __atomic_store_n(&flwb.datas[prev].next, flwb.datas[id].next, __ATOMIC_RELEASE);
-      }
+    if(prev == EMPTY){
+      __atomic_store_n(&bucket_heads[b], flwb.datas[id].next, __ATOMIC_RELEASE);
+    }else{
+      __atomic_store_n(&flwb.datas[prev].next, flwb.datas[id].next, __ATOMIC_RELEASE);
     }
+    __atomic_store_n(&bucket_sequences[b], __atomic_load_n(&bucket_sequences[b], __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
     flwb.produce(ti, id);
     return Result::ok;
   }
 
   bool next_copy(uint32_t b, const K* previous, K& key, V& value) const noexcept{
     for(;;){
-      uint64_t sequence = read_begin(b);
+      uint64_t sequence = __atomic_load_n(&bucket_sequences[b], __ATOMIC_ACQUIRE);
       uint32_t id = __atomic_load_n(&bucket_heads[b], __ATOMIC_ACQUIRE);
       if(previous){
         uint32_t p;
