@@ -1,5 +1,7 @@
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include "flat_hash_map.h"
 
 #define CHECK(c) do{ if(!(c)){ std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); std::abort(); } }while(0)

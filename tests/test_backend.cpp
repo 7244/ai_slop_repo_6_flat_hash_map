@@ -1,6 +1,8 @@
 #include <bit>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include "flat_hash_map.h"
 
