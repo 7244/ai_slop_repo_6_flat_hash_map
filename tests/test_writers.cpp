@@ -24,12 +24,12 @@ static void independent_buckets(){
   while(M::bucket_of(m.hash_for(b)) == bucket){
     ++b;
   }
-  CHECK(m.insert(0, a, 10) == M::Result::ok);
+  CHECK(m.update<1>(0, a, 10) == M::Result::ok);
   CHECK(M::try_lock(m.writer_locks[bucket]));
-  CHECK(m.replace(1, a, 11) == M::Result::contention);
+  CHECK(m.update<2>(1, a, 11) == M::Result::contention);
   CHECK(m.erase(1, a) == M::Result::contention);
-  CHECK(m.insert(1, b, 20) == M::Result::ok);
-  CHECK(m.replace(1, b, 21) == M::Result::ok);
+  CHECK(m.update<1>(1, b, 20) == M::Result::ok);
+  CHECK(m.update<2>(1, b, 21) == M::Result::ok);
   CHECK(*m.lookup(a) == 10 && *m.lookup(b) == 21);
   CHECK(m.erase(1, b) == M::Result::ok);
   M::unlock(m.writer_locks[bucket]);
@@ -56,7 +56,7 @@ static void concurrent_recycling(){
       };
       for(unsigned round = 0; round < 64; ++round){
         for(uint32_t key = ti; key < C; key += T){
-          retry([&]{ return m.insert(ti, key, key); });
+          retry([&]{ return m.template update<1>(ti, key, key); });
         }
         phase.arrive_and_wait();
         CHECK(count(m) == C);
@@ -99,11 +99,11 @@ static void writer_remapping(){
   };
   for(uintptr_t actor = 0; actor < 4; ++actor){
     for(uint32_t key = 0; key < C; ++key){
-      CHECK(activate()->insert(actor, key, key) == M::Result::ok);
+      CHECK(activate()->update<1>(actor, key, key) == M::Result::ok);
     }
     CHECK(count(*views[current]) == C);
     for(uint32_t key = 0; key < C; ++key){
-      CHECK(activate()->replace(actor, key, key + 1) == M::Result::ok);
+      CHECK(activate()->update<2>(actor, key, key + 1) == M::Result::ok);
       uint32_t value;
       CHECK(activate()->lookup_copy(key, value) == M::Result::ok && value == key + 1);
     }
@@ -124,18 +124,18 @@ static void idle_caches(){
   for(uintptr_t actor = 0; actor < T; ++actor){
     for(unsigned round = 0; round < 32; ++round){
       for(uint32_t key = 0; key < C; ++key){
-        CHECK(m.insert(actor, key, key) == M::Result::ok);
+        CHECK(m.template update<1>(actor, key, key) == M::Result::ok);
       }
       // Capacity is a guaranteed minimum; insert until safe consume reports full.
       uint32_t n = C;
-      while(n < M::slot_capacity() && m.insert(actor, n, n) == M::Result::ok){
+      while(n < M::slot_capacity() && m.template update<1>(actor, n, n) == M::Result::ok){
         ++n;
       }
       CHECK(n < M::slot_capacity());
       CHECK(count(m) == n);
-      CHECK(m.insert(actor, n, 0) == M::Result::full);
+      CHECK(m.template update<1>(actor, n, 0) == M::Result::full);
       for(uint32_t key = 0; key < n; ++key){
-        CHECK(m.replace(actor, key, key + 1) == M::Result::ok);
+        CHECK(m.template update<2>(actor, key, key + 1) == M::Result::ok);
       }
       for(uint32_t key = 0; key < n; ++key){
         CHECK(m.erase((actor + round + 1) % T, key) == M::Result::ok);

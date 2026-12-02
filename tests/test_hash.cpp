@@ -34,7 +34,7 @@ static void vectors(const std::array<uint64_t, 3>& expected){
       byte ^= 0x80;
     }
   }
-  CHECK(m.insert(0, *key, 42) == M::Result::ok);
+  CHECK(m.template update<1>(0, *key, 42) == M::Result::ok);
   uint32_t out = 0;
   CHECK(m.lookup_copy(*key, out) == M::Result::ok && out == 42);
 }
@@ -88,7 +88,7 @@ static void former_collisions(){
   }
   auto m = std::make_unique<M>();
   for(uint32_t i = 0; i < keys.size(); ++i){
-    CHECK(m->insert(0, keys[i], i) == M::Result::ok);
+    CHECK(m->update<1>(0, keys[i], i) == M::Result::ok);
   }
   for(uint32_t i = 0; i < keys.size(); ++i){
     uint32_t value;

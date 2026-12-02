@@ -36,7 +36,7 @@ static void bench(){
       byte = random >> 56;
     }
     std::memcpy((*keys)[i].data, &i, sizeof(i));
-    if(map->insert(0, (*keys)[i], i) != M::Result::ok){
+    if(map->template update<1>(0, (*keys)[i], i) != M::Result::ok){
       std::abort();
     }
   }

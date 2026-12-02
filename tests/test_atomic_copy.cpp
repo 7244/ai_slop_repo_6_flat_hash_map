@@ -17,11 +17,11 @@ static void padded_representations(){
   std::memset(&a, 0x55, sizeof(a));
   std::memset(&b, 0xaa, sizeof(b));
   a.data = b.data = 7;
-  CHECK(m.insert(0, a, b) == M::Result::ok);
-  CHECK(m.insert(0, b, a) == M::Result::ok);
+  CHECK(m.update<1>(0, a, b) == M::Result::ok);
+  CHECK(m.update<1>(0, b, a) == M::Result::ok);
   for(unsigned i = 0; i < 100; ++i){
-    CHECK(m.replace(0, a, b) == M::Result::ok);
-    CHECK(m.replace(0, b, a) == M::Result::ok);
+    CHECK(m.update<2>(0, a, b) == M::Result::ok);
+    CHECK(m.update<2>(0, b, a) == M::Result::ok);
     Padded out;
     CHECK(m.lookup_copy(a, out) == M::Result::ok);
     CHECK(std::memcmp(&out, &b, sizeof(out)) == 0);
@@ -49,12 +49,12 @@ static void array_copies(){
   T value;
   std::memset(&key, 0x55, sizeof(key));
   std::memset(&value, 0xaa, sizeof(value));
-  CHECK(m.insert(0, key, value) == M::Result::ok);
+  CHECK(m.template update<1>(0, key, value) == M::Result::ok);
   CHECK(m.lookup(key));
   T out;
   CHECK(m.lookup_copy(key, out) == M::Result::ok);
   CHECK(std::memcmp(&out, &value, sizeof(out)) == 0);
-  CHECK(m.replace(0, key, key) == M::Result::ok);
+  CHECK(m.template update<2>(0, key, key) == M::Result::ok);
   unsigned visited = 0;
   m.iterate([&](const T& k, T& v){
     CHECK(std::memcmp(&k, &key, sizeof(k)) == 0);
@@ -73,9 +73,9 @@ static void packed_copies(){
   using M = flat_hash_map<uint8_t, Packed, 8, 1>;
   static_assert(offsetof(M::Entry, value) % alignof(uint32_t) != 0);
   M m{};
-  CHECK(m.insert(0, 1, {0x12345678}) == M::Result::ok);
+  CHECK(m.update<1>(0, 1, {0x12345678}) == M::Result::ok);
   for(uint32_t i = 0; i < 100; ++i){
-    CHECK(m.replace(0, 1, {i}) == M::Result::ok);
+    CHECK(m.update<2>(0, 1, {i}) == M::Result::ok);
     Packed out;
     CHECK(m.lookup_copy(1, out) == M::Result::ok);
     CHECK(out.data == i);

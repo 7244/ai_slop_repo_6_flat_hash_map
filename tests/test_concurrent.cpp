@@ -18,7 +18,7 @@ static std::atomic<uint64_t> full_count{0};
 
 static Map::Result run_insert(uintptr_t ti, int k, int v){
   for(int i = 0; i < 1000000; ++i){
-    Map::Result r = m->insert(ti, k, v);
+    Map::Result r = m->update<1>(ti, k, v);
     if(r == Map::Result::contention){
       ++contention_count;
       continue;
@@ -50,7 +50,7 @@ static void worker(uintptr_t t){
   // replace own range, then erase evens
   for(int i = 0; i < PER; ++i){
     for(int k = 0; k < 1000000; ++k){
-      Map::Result rr = m->replace(t, base + i, i + 1);
+      Map::Result rr = m->update<2>(t, base + i, i + 1);
       if(rr == Map::Result::contention){
         ++contention_count;
         continue;
@@ -111,7 +111,7 @@ int main(){
   for(uintptr_t t = 0; t < TN; ++t){
     rs[t] = std::thread([t,&race_ok]{
       for(int i = 0; i < 1000000; ++i){
-        Map::Result r = m->insert(t, 777777777, (int)t);
+        Map::Result r = m->update<1>(t, 777777777, (int)t);
         if(r == Map::Result::ok){
           ++race_ok;
           return;

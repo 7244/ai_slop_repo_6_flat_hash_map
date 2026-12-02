@@ -30,7 +30,7 @@ using Map = flat_hash_map<MyKey, MyVal,
 // One creator, on fresh shared memory, before publishing it to attachers:
 Map* map = new (shared_memory) Map;
 
-auto r = map->insert(actor, key, value);
+auto r = map->update<1>(actor, key, value);   // BPF_NOEXIST
 MyVal* p = map->lookup(key);       // nullptr only when absent
 MyVal copy;
 r = map->lookup_copy(key, copy);   // ok / absent
@@ -60,11 +60,15 @@ and map metadata.
 
 ## Operations and backend adaptation
 
-- `insert(actor, key, value)`: only when absent.
-- `replace(actor, key, value)`: only when present, including at full capacity.
-- `upsert(actor, key, value, bool* inserted = nullptr)`: insert or replace.
-- `update(actor, key, value, uint64_t flags, bool* inserted = nullptr)`:
-  flags match `BPF_ANY=0`, `BPF_NOEXIST=1`, `BPF_EXIST=2`.
+- `update<Flags>(actor, key, value, bool* inserted = nullptr)`: `Flags` matches
+  BPF and is checked at compile time:
+  - `0` (`BPF_ANY`): insert or replace.
+  - `1` (`BPF_NOEXIST`): insert only when absent.
+  - `2` (`BPF_EXIST`): replace only when present, including at full capacity.
+
+  A backend receiving flags at runtime dispatches them itself, e.g.
+  `switch(flags){ case 0: return m.update<0>(...); ... default: return -EINVAL; }`.
+  In templated code, write `m.template update<1>(...)`.
 - `erase(actor, key)`: delete or report absent.
 - `lookup(key)`: return a value pointer; const overload returns `const V*`.
 - `lookup_copy(key, out)`: sequence-validated copy, leaving `out` untouched when
@@ -79,11 +83,6 @@ and map metadata.
 
 Results are `ok / exists / absent / full / contention`. The backend translates
 them to its own error codes (for BPF: `EEXIST / ENOENT / E2BIG / EAGAIN`).
-
-Flags other than 0/1/2 are a programming error and call
-`FLAT_HASH_MAP_ABORT()`, which defaults to `std::abort()`. Define it before
-including the header to handle them differently; if it returns, the operation
-returns `contention` without changing the map, so retrying it never succeeds.
 
 Mutations use try-locks: contention returns `contention`, with membership,
 values, and output arguments unchanged. `full` means upstream safe consume

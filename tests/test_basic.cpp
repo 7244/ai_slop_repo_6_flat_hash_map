@@ -48,7 +48,7 @@ int main(){
   m->iterate([](const int&, int&){ CHECK(false); });
 
   for(int i = 1; i <= 1000; ++i){
-    CHECK(m->insert(0, i, i * 10) == Map::Result::ok);
+    CHECK(m->update<1>(0, i, i * 10) == Map::Result::ok);
   }
   CHECK(count(*m) == 1000);
   for(int i = 1; i <= 1000; ++i){
@@ -58,17 +58,17 @@ int main(){
   CHECK(m->lookup(0) == nullptr);
   CHECK(m->lookup(1001) == nullptr);
 
-  CHECK(m->insert(0, 42, 1) == Map::Result::exists);
+  CHECK(m->update<1>(0, 42, 1) == Map::Result::exists);
   CHECK(*m->lookup(42) == 420);
 
-  CHECK(m->replace(0, 42, 4242) == Map::Result::ok);
+  CHECK(m->update<2>(0, 42, 4242) == Map::Result::ok);
   CHECK(*m->lookup(42) == 4242);
-  CHECK(m->replace(0, 424242, 1) == Map::Result::absent);
+  CHECK(m->update<2>(0, 424242, 1) == Map::Result::absent);
 
   bool ins = false;
-  CHECK(m->upsert(0, 2001, 7, &ins) == Map::Result::ok && ins);
+  CHECK(m->update<0>(0, 2001, 7, &ins) == Map::Result::ok && ins);
   CHECK(*m->lookup(2001) == 7);
-  CHECK(m->upsert(0, 2001, 8, &ins) == Map::Result::ok && !ins);
+  CHECK(m->update<0>(0, 2001, 8, &ins) == Map::Result::ok && !ins);
   CHECK(*m->lookup(2001) == 8);
 
   CHECK(m->erase(0, 2001) == Map::Result::ok);
@@ -86,17 +86,17 @@ int main(){
   Map2* m2 = new (backing2) Map2();
   Rec r1{{1, 2}, 3, {4, 5, 6}};
   Rec r2{{1, 2}, 3, {4, 5, 7}};
-  CHECK(m2->insert(0, r1, 111) == Map2::Result::ok);
-  CHECK(m2->insert(0, r1, 222) == Map2::Result::exists);
-  CHECK(m2->insert(0, r2, 333) == Map2::Result::ok);
+  CHECK(m2->update<1>(0, r1, 111) == Map2::Result::ok);
+  CHECK(m2->update<1>(0, r1, 222) == Map2::Result::exists);
+  CHECK(m2->update<1>(0, r2, 333) == Map2::Result::ok);
   CHECK(*m2->lookup(r1) == 111);
   CHECK(*m2->lookup(r2) == 333);
 
   MapArr* m3 = new (backing3) MapArr();
   int k1[4] = {1, 2, 3, 4};
   int k2[4] = {1, 2, 3, 5};
-  CHECK(m3->insert(0, k1, 10) == MapArr::Result::ok);
-  CHECK(m3->insert(0, k2, 20) == MapArr::Result::ok);
+  CHECK(m3->update<1>(0, k1, 10) == MapArr::Result::ok);
+  CHECK(m3->update<1>(0, k2, 20) == MapArr::Result::ok);
   CHECK(*m3->lookup(k1) == 10);
   CHECK(*m3->lookup(k2) == 20);
 
@@ -107,7 +107,7 @@ int main(){
   uintptr_t live = 0;
   MapSmall::Result r = MapSmall::Result::ok;
   for(uintptr_t i = 0; i < MapSmall::slot_capacity() + 1000; ++i){
-    r = ms->insert(0, (int)(1000000 + i), (int)i);
+    r = ms->update<1>(0, (int)(1000000 + i), (int)i);
     if(r == MapSmall::Result::ok){
       ++live;
     }else{
@@ -121,7 +121,7 @@ int main(){
     CHECK(ms->erase(0, (int)(1000000 + i)) == MapSmall::Result::ok);
   }
   for(uintptr_t i = 0; i < 100; ++i){
-    CHECK(ms->insert(0, (int)(2000000 + i), (int)i) == MapSmall::Result::ok);
+    CHECK(ms->update<1>(0, (int)(2000000 + i), (int)i) == MapSmall::Result::ok);
   }
   CHECK(count(*ms) == live);
 
@@ -136,13 +136,13 @@ int main(){
   std::printf("views: %p vs %p\n", v1, v2);
   MapSmall* a = new (v1) MapSmall;
   MapSmall* b = (MapSmall*)v2;
-  CHECK(a->insert(0, 11, 110) == MapSmall::Result::ok);
+  CHECK(a->update<1>(0, 11, 110) == MapSmall::Result::ok);
   int* pv = b->lookup(11);
   CHECK(pv && *pv == 110);
-  CHECK(b->insert(1, 12, 120) == MapSmall::Result::ok);
+  CHECK(b->update<1>(1, 12, 120) == MapSmall::Result::ok);
   pv = a->lookup(12);
   CHECK(pv && *pv == 120);
-  CHECK(b->replace(1, 11, 111) == MapSmall::Result::ok);
+  CHECK(b->update<2>(1, 11, 111) == MapSmall::Result::ok);
   pv = a->lookup(11);
   CHECK(pv && *pv == 111);
   CHECK(a->erase(0, 12) == MapSmall::Result::ok);

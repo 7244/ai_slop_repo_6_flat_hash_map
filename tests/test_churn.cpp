@@ -38,7 +38,7 @@ static void churn(){
   using M = flat_hash_map<uint64_t, Value, C, 4, 4, Buckets>;
   M m{};
   for(uint64_t k = 0; k < C; ++k){
-    CHECK(m.insert(0, k, {k, 0, UINT64_MAX}) == M::Result::ok);
+    CHECK(m.template update<1>(0, k, {k, 0, UINT64_MAX}) == M::Result::ok);
   }
   std::atomic<bool> start{false};
   std::atomic<bool> stop{false};
@@ -83,11 +83,11 @@ static void churn(){
         if(ti == 0){
           // Carry the same actor's spare between two permanently present keys.
           key = (seq % 2) * 63;
-          CHECK(retry<M>([&]{ return m.replace(ti, key, {key, seq, ~seq}); }) == M::Result::ok);
+          CHECK(retry<M>([&]{ return m.template update<2>(ti, key, {key, seq, ~seq}); }) == M::Result::ok);
         }else{
           CHECK(retry<M>([&]{ return m.erase(ti, key); }) == M::Result::ok);
           key = ti + (seq % 2) * C;
-          CHECK(retry<M>([&]{ return m.insert(ti, key, {key, seq, ~seq}); }) == M::Result::ok);
+          CHECK(retry<M>([&]{ return m.template update<1>(ti, key, {key, seq, ~seq}); }) == M::Result::ok);
         }
       }
     });
@@ -104,11 +104,11 @@ static void churn(){
   CHECK(count(m) == C);
   // Capacity is a guaranteed minimum; insert until safe consume reports full.
   uint64_t extra = 0;
-  while(extra < M::slot_capacity() && m.insert(0, 1000 + extra, {1000 + extra, 0, UINT64_MAX}) == M::Result::ok){
+  while(extra < M::slot_capacity() && m.template update<1>(0, 1000 + extra, {1000 + extra, 0, UINT64_MAX}) == M::Result::ok){
     ++extra;
   }
   CHECK(extra < M::slot_capacity());
-  CHECK(m.insert(0, 1000 + extra, {1000 + extra, 0, UINT64_MAX}) == M::Result::full);
+  CHECK(m.template update<1>(0, 1000 + extra, {1000 + extra, 0, UINT64_MAX}) == M::Result::full);
   uint64_t visited = 0;
   m.iterate([&](const uint64_t& k, Value& v){
     CHECK(k == v.key && v.inverse == ~v.sequence);
@@ -122,7 +122,7 @@ static void churn(){
     CHECK(m.erase(0, 1000 + k) == M::Result::ok);
   }
   for(uint64_t k = 0; k < C; ++k){
-    CHECK(m.insert(3, k, {k, 0, UINT64_MAX}) == M::Result::ok);
+    CHECK(m.template update<1>(3, k, {k, 0, UINT64_MAX}) == M::Result::ok);
   }
   std::printf("churn buckets=%zu reads=%llu\n", Buckets, (unsigned long long)reads.load());
 }
@@ -141,7 +141,7 @@ static void concurrent_capacity(){
       }
       for(int i = 0; i < 100; ++i){
         int key = (int)ti * 100 + i;
-        auto r = retry<M>([&]{ return m.insert(ti, key, key); });
+        auto r = retry<M>([&]{ return m.update<1>(ti, key, key); });
         if(r == M::Result::full){
           return;
         }

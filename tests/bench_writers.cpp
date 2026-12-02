@@ -178,7 +178,7 @@ static void map_bench(bool churn, unsigned threads){
   auto map = std::make_unique<M>();
   for(unsigned ti = 0; ti < threads; ++ti){
     for(uint32_t key = 0; key < 1024; ++key){
-      if(map->insert(ti, make_key<K>(ti, key), {0, 0, 100}) != M::Result::ok){
+      if(map->template update<1>(ti, make_key<K>(ti, key), {0, 0, 100}) != M::Result::ok){
         std::abort();
       }
     }
@@ -201,9 +201,9 @@ static void map_bench(bool churn, unsigned threads){
         K key = make_key<K>(ti, i % 1024);
         if(churn){
           retry([&]{ return map->erase(ti, key); });
-          retry([&]{ return map->insert(ti, key, {i, i, 100}); });
+          retry([&]{ return map->template update<1>(ti, key, {i, i, 100}); });
         }else{
-          retry([&]{ return map->replace(ti, key, {i, i, 100}); });
+          retry([&]{ return map->template update<2>(ti, key, {i, i, 100}); });
         }
       }
       stats.checksum = Iterations;

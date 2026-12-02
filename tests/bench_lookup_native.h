@@ -143,7 +143,7 @@ static void lookup_cases(Run&& run){
       auto workload = std::make_unique<LookupWorkload>();
       workload->mask = entries - 1;
       for(uint32_t i = 0; i < entries; ++i){
-        require(map->insert(0, make_key(i), i + 1) == M::Result::ok, "populate flat hash map failed");
+        require(map->template update<1>(0, make_key(i), i + 1) == M::Result::ok, "populate flat hash map failed");
         workload->queries[i] = {make_key(hit ? i : Capacity + i), hit ? i + 1 : 0};
       }
       std::mt19937 random(1);

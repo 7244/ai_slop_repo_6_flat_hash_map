@@ -38,9 +38,9 @@ static Map::Result run_op(Map* m, uintptr_t ti, int kind, int k, int v){
   for(int i = 0; i < 1000000; ++i){
     Map::Result r;
     if(kind == 0){
-      r = m->insert(ti, k, v);
+      r = m->update<1>(ti, k, v);
     }else if(kind == 1){
-      r = m->replace(ti, k, v);
+      r = m->update<2>(ti, k, v);
     }else{
       r = m->erase(ti, k);
     }
