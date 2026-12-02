@@ -47,7 +47,6 @@ struct flat_hash_map{
     uintptr_t blocks_base;
     uint32_t id;
   }spares[MaxThreads];
-  alignas(storage_t) uint64_t hash_seed;
 
   static constexpr uint64_t hash_secret[3] = {
     0x2d358dccaa6c78a5ULL, 0x8bb84b93962eacc9ULL, 0x4b33a62ed433d4a3ULL
@@ -61,9 +60,7 @@ struct flat_hash_map{
     hash_multiply(a, b);
     return a ^ b;
   }
-  static constexpr uint64_t prepare_hash_seed(uint64_t seed) noexcept{
-    return seed ^ hash_mix64(seed ^ hash_secret[2], hash_secret[1]);
-  }
+  static constexpr uint64_t hash_seed = hash_mix64(hash_secret[2], hash_secret[1]);
   template <typename Word>
   static Word hash_read(const unsigned char* p) noexcept{
     Word word;
@@ -74,7 +71,8 @@ struct flat_hash_map{
     return word;
   }
   template <typename T>
-  static uint64_t hash_prepared(const T& v, uint64_t seed) noexcept{
+  static uint64_t hash_for(const T& v) noexcept{
+    uint64_t seed = hash_seed;
     const auto* p = (const unsigned char*)&v;
     uint64_t a;
     uint64_t b;
@@ -129,15 +127,8 @@ struct flat_hash_map{
     return hash_mix64(a ^ 0xaaaaaaaaaaaaaaaaULL, b ^ hash_secret[1] ^ remaining);
   }
   template <typename T>
-  static uint64_t hash_value(const T& v, uint64_t seed = 0) noexcept{
-    return hash_prepared(v, prepare_hash_seed(seed));
-  }
-  template <typename T>
   static bool values_equal(const T& a, const T& b) noexcept{
     return __builtin_memcmp(&a, &b, sizeof(T)) == 0;
-  }
-  uint64_t hash_for(const K& key) const noexcept{
-    return hash_prepared(key, hash_seed);
   }
   static constexpr uint32_t bucket_of(uint64_t h) noexcept{
     return (uint32_t)(h % (uint64_t)BucketCount);
@@ -398,6 +389,5 @@ struct flat_hash_map{
       spares[i].blocks_base = reinterpret_cast<uintptr_t>(&flwb.blocks);
       spares[i].id = flwb.consume(i);
     }
-    hash_seed = prepare_hash_seed(0);
   }
 };
