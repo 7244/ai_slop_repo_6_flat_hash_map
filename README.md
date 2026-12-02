@@ -128,8 +128,9 @@ Keys stored in the map are immutable while published.
 `lookup`, `lookup_copy`, and iteration acquire **no locks** and perform **no
 writes to shared memory**. They optimistically traverse atomic bucket heads,
 hashes, key bytes, and links, accepting a result only when the bucket's 64-bit
-mutation counter is unchanged between the start and end of the read. A changed
-counter or a walk exceeding `slot_capacity()` steps causes a retry, never
+mutation counter is unchanged between the start and end of the read. The
+counter is also checked before each chain step, so a walk that strays into a
+recycled entry stops at the next step. A changed counter causes a retry, never
 a false miss. Only writers acquire bucket locks or use the allocator.
 
 Each write makes exactly one shared link store. Insert and replace fully
