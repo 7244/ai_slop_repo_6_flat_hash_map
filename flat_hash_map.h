@@ -297,7 +297,7 @@ struct flat_hash_map{
 
   // flags match BPF_ANY (0), BPF_NOEXIST (1), BPF_EXIST (2).
   Result update(uintptr_t ti, const K& key, const V& value, uint64_t flags, bool* inserted = nullptr) noexcept{
-    if(ti >= MaxThreads || flags > 2){
+    if(flags > 2){
       FLAT_HASH_MAP_ABORT();
 
       // random error is pretty much okay.
@@ -351,12 +351,6 @@ struct flat_hash_map{
   }
 
   Result erase(uintptr_t ti, const K& key) noexcept{
-    if(ti >= MaxThreads){
-      FLAT_HASH_MAP_ABORT();
-
-      // random error is pretty much okay.
-      return Result::contention;
-    }
     uint64_t h = hash_for(key);
     uint32_t b = bucket_of(h);
     auto& word = writer_locks[b];
