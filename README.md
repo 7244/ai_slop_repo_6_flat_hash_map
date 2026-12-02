@@ -110,8 +110,8 @@ consistently or use padding-free keys. Copying key representations with
 
 Hashing uses an in-header, fixed-key-size specialization of
 [rapidhash V3 Nano](https://github.com/Nicoshev/rapidhash/tree/1ae7842f59f25929a338e5a76e3fa350673e48e1).
-The parameterless constructor prepares a fixed seed of zero; the seed
-participates in hashing the key bytes. Short keys use bounded `memcpy` word
+The seed is fixed at zero and prepared at compile time; it is not stored in
+the map. Short keys use bounded `memcpy` word
 loads, including packed and unaligned keys. The 12/13-byte paths reuse 32-bit
 words to avoid wide loads across freshly stored fields while producing the same
 upstream hash values.
@@ -193,7 +193,6 @@ bucket_sequences[BucketCount] mutation counter, +1 per completed write
 writer_locks[BucketCount] one writer per bucket, independent across buckets
 flwb<Entry>              preallocated entries + per-actor allocation/recycling
 spares[MaxThreads]       replacement Entry ID + allocator mapping base per actor
-prepared hash_seed
 
 Entry = { cached_hash, key, value, next_entry_id }
 ```
