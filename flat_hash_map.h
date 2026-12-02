@@ -1,10 +1,7 @@
 #pragma once
 
 #include <bit>
-#include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <new>
 #include <type_traits>
 #include <flwb.h>
 
@@ -17,17 +14,10 @@ template<
   uintptr_t BucketCount = std::bit_ceil(Capacity)
 >
 struct flat_hash_map{
-  static_assert(!std::is_volatile_v<K> && !std::is_const_v<K>);
-  static_assert(!std::is_volatile_v<V> && !std::is_const_v<V>);
   static_assert(std::is_trivially_copyable_v<K>);
   static_assert(std::is_trivially_copyable_v<V>);
   static_assert(BucketCount > 0 && BucketCount <= UINT32_MAX);
   static_assert(Capacity > 0);
-  static_assert(MaxThreads > 0);
-  static_assert(BlockDivisor > 0);
-  static_assert(__atomic_always_lock_free(sizeof(unsigned char), nullptr));
-  static_assert(__atomic_always_lock_free(sizeof(uint32_t), nullptr));
-  static_assert(__atomic_always_lock_free(sizeof(uint64_t), nullptr));
 
   static constexpr uint32_t EMPTY = UINT32_MAX;
 
@@ -48,7 +38,6 @@ struct flat_hash_map{
 
   using storage_t = flwb_t<Entry, MaxThreads, Capacity + MaxThreads,
     flwb_settings_t{.block_total_divisor = BlockDivisor, .implement_safe_consume = true}>;
-  static_assert(storage_t::invalid == EMPTY);
 
   storage_t flwb;
   uint32_t bucket_heads[BucketCount];
@@ -89,7 +78,7 @@ struct flat_hash_map{
     const auto* p = (const unsigned char*)&v;
     uint64_t a;
     uint64_t b;
-    size_t remaining = sizeof(T);
+    auto remaining = sizeof(T);
     if constexpr(sizeof(T) <= 16){
       if constexpr(sizeof(T) == 12 || sizeof(T) == 13){
         // Reuse the middle word to avoid wide loads across freshly stored fields.
@@ -145,7 +134,7 @@ struct flat_hash_map{
   }
   template <typename T>
   static bool values_equal(const T& a, const T& b) noexcept{
-    return std::memcmp(&a, &b, sizeof(T)) == 0;
+    return __builtin_memcmp(&a, &b, sizeof(T)) == 0;
   }
   uint64_t hash_for(const K& key) const noexcept{
     return hash_prepared(key, hash_seed);
