@@ -215,18 +215,13 @@ struct flat_hash_map{
       if(!find_read(b, h, key, sequence, id)){
         continue;
       }
-      V snapshot;
       if(id != EMPTY){
-        copy_slot(snapshot, flwb.datas[id].value);
+        copy_slot(out, flwb.datas[id].value);
       }
       if(!read_valid(b, sequence)){
         continue;
       }
-      if(id == EMPTY){
-        return Result::absent;
-      }
-      copy_slot(out, snapshot);
-      return Result::ok;
+      return id == EMPTY ? Result::absent : Result::ok;
     }
   }
 
