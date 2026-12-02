@@ -1,8 +1,5 @@
 #pragma once
 
-// Fixed-capacity, shared-memory hash map. See README.md for synchronization,
-// bytewise key identity, allocator accounting, and returned-pointer contracts.
-#include <cstdlib>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -10,11 +7,6 @@
 #include <new>
 #include <type_traits>
 #include <flwb.h>
-
-#ifndef FLAT_HASH_MAP_ABORT
-  #define FLAT_HASH_MAP_ABORT() std::abort()
-#endif
-// FLAT_HASH_MAP_ABORT can be used for set a panic value without aborting program.
 
 template<
   typename K,
@@ -258,16 +250,6 @@ struct flat_hash_map{
     }
   }
 
-  Result insert(uintptr_t ti, const K& key, const V& value) noexcept{
-    return update(ti, key, value, 1);
-  }
-  Result replace(uintptr_t ti, const K& key, const V& value) noexcept{
-    return update(ti, key, value, 2);
-  }
-  Result upsert(uintptr_t ti, const K& key, const V& value, bool* inserted = nullptr) noexcept{
-    return update(ti, key, value, 0, inserted);
-  }
-
   void bind_writer(uintptr_t ti) noexcept{
     uintptr_t base = reinterpret_cast<uintptr_t>(&flwb.blocks);
     uintptr_t old_base = spares[ti].blocks_base;
@@ -295,14 +277,10 @@ struct flat_hash_map{
     return Result::ok;
   }
 
-  // flags match BPF_ANY (0), BPF_NOEXIST (1), BPF_EXIST (2).
-  Result update(uintptr_t ti, const K& key, const V& value, uint64_t flags, bool* inserted = nullptr) noexcept{
-    if(flags > 2){
-      FLAT_HASH_MAP_ABORT();
+  template <uint64_t Flags>
+  Result update(uintptr_t ti, const K& key, const V& value, bool* inserted = nullptr) noexcept{
+    static_assert(Flags <= 2, "flags must be BPF_ANY (0), BPF_NOEXIST (1) or BPF_EXIST (2)");
 
-      // random error is pretty much okay.
-      return Result::contention;
-    }
     uint64_t h = hash_for(key);
     uint32_t b = bucket_of(h);
     auto& word = writer_locks[b];
@@ -312,10 +290,10 @@ struct flat_hash_map{
     LockGuard guard(word);
     uint32_t prev;
     uint32_t id = find_locked(b, h, key, prev);
-    if(id != EMPTY && flags == 1){
+    if(id != EMPTY && Flags == 1){
       return Result::exists;
     }
-    if(id == EMPTY && flags == 2){
+    if(id == EMPTY && Flags == 2){
       return Result::absent;
     }
 
@@ -434,5 +412,3 @@ struct flat_hash_map{
     hash_seed = prepare_hash_seed(0);
   }
 };
-
-#undef FLAT_HASH_MAP_ABORT
