@@ -59,13 +59,10 @@ static void churn(){
           CHECK(v.key == k && v.inverse == ~v.sequence);
           ++reads;
         }
-        Value maybe{UINT64_MAX, UINT64_MAX, 0};
+        // On absent, `maybe` may hold bytes from a retried attempt; only ok is checked.
+        Value maybe;
         auto r = m.lookup_copy(1, maybe);
-        if(r == M::Result::absent){
-          CHECK(maybe.key == UINT64_MAX && maybe.sequence == UINT64_MAX && maybe.inverse == 0);
-        }else{
-          CHECK(r == M::Result::ok && maybe.key == 1 && maybe.inverse == ~maybe.sequence);
-        }
+        CHECK(r == M::Result::absent || (r == M::Result::ok && maybe.key == 1 && maybe.inverse == ~maybe.sequence));
         m.iterate([](const uint64_t& k, Value& v){
           CHECK(k == v.key && v.inverse == ~v.sequence);
         });

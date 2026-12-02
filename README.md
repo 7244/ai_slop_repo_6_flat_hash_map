@@ -71,8 +71,9 @@ and map metadata.
   In templated code, write `m.template update<1>(...)`.
 - `erase(actor, key)`: delete or report absent.
 - `lookup(key)`: return a value pointer; const overload returns `const V*`.
-- `lookup_copy(key, out)`: sequence-validated copy, leaving `out` untouched when
-  absent.
+- `lookup_copy(key, out)`: sequence-validated copy straight into `out`. Read
+  `out` only after `ok`; on `absent` it may hold bytes from an attempt that
+  was retried due to a concurrent write.
 - `iterate(callback)`: weakly consistent enumeration of **copies**, with at
   most `slot_capacity()` callbacks.
 - `slot_capacity()`: the physical slot count, including allocator overhead and

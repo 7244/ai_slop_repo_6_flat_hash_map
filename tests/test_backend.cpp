@@ -129,7 +129,6 @@ static void collisions_and_contention(){
 
   int out = -1;
   CHECK(m.lookup_copy(99, out) == M::Result::absent);
-  CHECK(out == -1);
   CHECK(m.lookup_copy(3, out) == M::Result::ok && out == 31);
 }
 
