@@ -144,22 +144,22 @@ readers. As with any finite sequence counter, a read must not span a complete
 wrap (2^64 bucket mutations).
 
 Every shared metadata write uses release ordering, and optimistic metadata
-reads use acquire ordering. Key/value copies use whole-object atomic stores and
-loads for native lock-free 1/2/4/8-byte types whose alignment is at least their
-size, including scalar wrappers and fixed arrays meeting those requirements.
-Other types use bytewise atomic copies. Key comparison uses the same access
-width as key publication. Release-publishing an index makes the initialized
-entry visible. Reading a counter value first makes the publication that
-preceded its increment visible.
+reads use acquire ordering. Key/value bytes are copied and compared with plain
+`memcpy`/`memcmp`; only links, hashes, and counters are atomic, so a reader can
+never follow a torn index. Writers issue a release fence before writing an
+entry, and readers issue an acquire fence before the final counter check, so a
+torn key/value copy always fails validation and is retried. Release-publishing
+an index makes the initialized entry visible. Reading a counter value first
+makes the publication that preceded its increment visible.
 
 For reuse, the old unlink precedes new slot initialization through `flwb`'s
 block exchange or the actor's exclusive ownership of its cache/spare. A reader
 holding an old index that observes newly initialized bytes must therefore reject
 the old bucket sequence. No pointer/entry reclamation domain is needed for
 traversal because the entry array is never freed while the map is attached.
-Plain `memcpy` is used only for local/caller-owned copies; sequence
-validation alone would not make concurrent plain shared-memory copies valid
-C++ accesses. See [the bytewise atomic-copy rationale](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2020/p1478r5.html).
+Concurrent plain copies of a slot being rewritten are formally a C++ data race;
+the map relies on GCC/Clang behavior on supported targets, as typical seqlocks
+do. ThreadSanitizer reports these by design and is not part of verification.
 
 Returned pointers retain an allocated address, but their contents may change
 after replacement, deletion, and reuse. There is **no read-section or grace-
@@ -168,19 +168,10 @@ slot initialization and can observe another key's value. This is the accepted
 `flwb` value-memory contract, not a promise of a race-free C++ value snapshot.
 
 `lookup_copy` and iteration validate their copied values against map
-insert/replace/delete operations. For a value satisfying `whole_atomic_copy<V>`,
-each copy is also a single atomic load: an in-place atomic update of the same
-width over the entire value cannot tear. This includes a struct containing only
-one `uint32_t`, updated through that member with a 32-bit atomic operation.
-Such updates still bypass the bucket mutation counter and require the caller to keep
-the entry present and unreplaced while using its pointer.
-
-Smaller field updates within a whole-atomically copied value, or wider field
-updates within a bytewise-copied value, do not meet this matching-width contract.
-The caller owns synchronization for those cases and any multi-field snapshot
-protocol. Coordinate such writes with copying or use a caller-owned field-wise
-snapshot. A multi-byte value using bytewise copies is not an atomic snapshot of
-in-place writes, even when those writes are individually atomic.
+insert/replace/delete operations only. In-place writes through a `lookup()`
+pointer bypass the bucket counter, so a concurrent copy may observe them torn,
+even when the writes are atomic. The caller owns synchronization between such
+writes and copying.
 
 Iteration validates a copied key/value pair before calling the callback,
 without acquiring a lock. The callback may reenter the map or throw;
@@ -263,7 +254,6 @@ Use a separate `BUILD` directory when changing compiler or sanitizer flags:
 ```sh
 make -C tests test CXX=g++ BUILD=build-gcc CXXFLAGS='--param destructive-interference-size=64'
 make -C tests test BUILD=build-asan CXXFLAGS='-g -fsanitize=address,undefined'
-make -C tests test BUILD=build-tsan CXXFLAGS='-g -fsanitize=thread'
 ```
 
 The tests cover allocator behavior, capacity, and safe-consume exhaustion with
@@ -273,8 +263,7 @@ backend key types, upstream hash vectors across short/tail/block boundaries,
 unaligned hashing, sequential-key distribution and a 4096-key former collision
 family, guaranteed capacity and `full` reporting with idle actors, repeated full-map
 replacement, forced contention, collision-chain mutation, reentrant iteration,
-concurrent copied-value integrity, in-place 8/16/32/64-bit atomic updates during
-copy lookup and iteration, padding preservation, underaligned/array copies,
+concurrent copied-value integrity, padding preservation, underaligned/array copies,
 cross-bucket spare reuse, read-only traversal while writer locks are held,
 independent bucket writers, concurrent full-capacity allocation/recycling,
 cache rebasing with the previous mapping inaccessible, capacity races, and
