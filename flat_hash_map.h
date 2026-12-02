@@ -2,7 +2,7 @@
 
 // Fixed-capacity, shared-memory hash map. See README.md for synchronization,
 // bytewise key identity, allocator accounting, and returned-pointer contracts.
-#include <cerrno>
+#include <cstdlib>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +10,11 @@
 #include <new>
 #include <type_traits>
 #include <flwb.h>
+
+#ifndef FLAT_HASH_MAP_ABORT
+  #define FLAT_HASH_MAP_ABORT() std::abort()
+#endif
+// FLAT_HASH_MAP_ABORT can be used for set a panic value without aborting program.
 
 template<
   typename K,
@@ -39,8 +44,7 @@ struct flat_hash_map{
     exists,
     absent,
     full,
-    contention,
-    invalid
+    contention
   };
 
   struct Entry{
@@ -294,7 +298,10 @@ struct flat_hash_map{
   // flags match BPF_ANY (0), BPF_NOEXIST (1), BPF_EXIST (2).
   Result update(uintptr_t ti, const K& key, const V& value, uint64_t flags, bool* inserted = nullptr) noexcept{
     if(ti >= MaxThreads || flags > 2){
-      return Result::invalid;
+      FLAT_HASH_MAP_ABORT();
+
+      // random error is pretty much okay.
+      return Result::contention;
     }
     uint64_t h = hash_for(key);
     uint32_t b = bucket_of(h);
@@ -345,7 +352,10 @@ struct flat_hash_map{
 
   Result erase(uintptr_t ti, const K& key) noexcept{
     if(ti >= MaxThreads){
-      return Result::invalid;
+      FLAT_HASH_MAP_ABORT();
+
+      // random error is pretty much okay.
+      return Result::contention;
     }
     uint64_t h = hash_for(key);
     uint32_t b = bucket_of(h);
@@ -417,18 +427,6 @@ struct flat_hash_map{
     return storage_t::data_amount;
   }
 
-  static constexpr int error_number(Result r) noexcept{
-    switch(r){
-      case Result::ok: return 0;
-      case Result::exists: return EEXIST;
-      case Result::absent: return ENOENT;
-      case Result::full: return E2BIG;
-      case Result::contention: return EAGAIN;
-      case Result::invalid: return EINVAL;
-    }
-    return EINVAL;
-  }
-
   flat_hash_map() noexcept{
     for(uintptr_t i = 0; i < BucketCount; ++i){
       bucket_heads[i] = EMPTY;
@@ -442,3 +440,5 @@ struct flat_hash_map{
     hash_seed = prepare_hash_seed(0);
   }
 };
+
+#undef FLAT_HASH_MAP_ABORT
