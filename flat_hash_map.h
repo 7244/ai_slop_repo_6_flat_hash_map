@@ -166,7 +166,7 @@ struct flat_hash_map{
   // A failed/changed walk is retried, never reported as a missing key.
   bool find_read(uint32_t b, uint64_t h, const K& key, uint64_t sequence, uint32_t& id) const noexcept{
     id = __atomic_load_n(&bucket_heads[b], __ATOMIC_ACQUIRE);
-    for(uintptr_t steps = 0; id != EMPTY && steps < storage_t::data_amount; ++steps){
+    while(id != EMPTY){
       if(!read_valid(b, sequence)){
         return false;
       }
@@ -176,7 +176,7 @@ struct flat_hash_map{
       }
       id = __atomic_load_n(&e.next, __ATOMIC_ACQUIRE);
     }
-    return id == EMPTY;
+    return true;
   }
 
   uint32_t find_locked(uint32_t b, uint64_t h, const K& key, uint32_t& prev) const noexcept{
