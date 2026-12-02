@@ -64,7 +64,7 @@ and map metadata.
 - `replace(actor, key, value)`: only when present, including at full capacity.
 - `upsert(actor, key, value, bool* inserted = nullptr)`: insert or replace.
 - `update(actor, key, value, uint64_t flags, bool* inserted = nullptr)`:
-  flags match `BPF_ANY=0`, `BPF_NOEXIST=1`, `BPF_EXIST=2`. Other flags are invalid.
+  flags match `BPF_ANY=0`, `BPF_NOEXIST=1`, `BPF_EXIST=2`.
 - `erase(actor, key)`: delete or report absent.
 - `lookup(key)`: return a value pointer; const overload returns `const V*`.
 - `lookup_copy(key, out)`: sequence-validated copy, leaving `out` untouched when
@@ -77,18 +77,20 @@ and map metadata.
   The map keeps no element count; callers needing one can count via `iterate`
   when quiescent or track it themselves.
 
-Results are `ok / exists / absent / full / contention / invalid`.
-`error_number(result)` maps these to `0 / EEXIST / ENOENT / E2BIG / EAGAIN /
-EINVAL`, without changing `errno`. The backend can translate to negative error
-codes or set `errno` and return failure as its interface requires.
+Results are `ok / exists / absent / full / contention`. The backend translates
+them to its own error codes (for BPF: `EEXIST / ENOENT / E2BIG / EAGAIN`).
+
+An actor ID `>= MaxThreads` or flags other than 0/1/2 are programming errors and
+call `FLAT_HASH_MAP_ABORT()`, which defaults to `std::abort()`. Define it before
+including the header to handle them differently; if it returns, the operation
+returns `contention` without changing the map, so retrying it never succeeds.
 
 Mutations use try-locks: contention returns `contention`, with membership,
 values, and output arguments unchanged. `full` means upstream safe consume
 reported allocator exhaustion (never before `Capacity` live entries), never
 merely lock contention. The backend must retry contention
 where its callers require a completed operation; it must not treat contention
-as an existing key, a missing key, or exhausted capacity. Invalid actor IDs and
-flags report `invalid` and should not be retried.
+as an existing key, a missing key, or exhausted capacity.
 
 Each bucket has its own writer lock.
 Allocation and recycling call upstream `consume` / `produce`, with

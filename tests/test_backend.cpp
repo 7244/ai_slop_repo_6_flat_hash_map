@@ -2,6 +2,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
+
+// Count invalid-argument calls instead of aborting, to test the hook.
+static unsigned invalid_calls = 0;
+#define FLAT_HASH_MAP_ABORT() (++invalid_calls)
 #include "flat_hash_map.h"
 
 #define CHECK(c) do{ if(!(c)){ std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); std::abort(); } }while(0)
@@ -128,16 +132,18 @@ static void collisions_and_contention(){
   int out = -1;
   CHECK(m.lookup_copy(99, out) == M::Result::absent);
   CHECK(out == -1);
-  CHECK(m.update(0, 3, 99, 3) == M::Result::invalid);
-  CHECK(m.update(0, 3, 99, 1ULL << 32) == M::Result::invalid);
-  CHECK(m.replace(2, 3, 99) == M::Result::invalid);
+  // Invalid flags or actor IDs call FLAT_HASH_MAP_ABORT and leave the map unchanged.
+  invalid_calls = 0;
+  m.update(0, 3, 99, 3);
+  m.update(0, 3, 99, 1ULL << 32);
+  m.replace(2, 3, 99);
+  m.insert(2, 4, 99);
+  bool dummy = false;
+  m.upsert(2, 4, 99, &dummy);
+  m.erase(2, 3);
+  CHECK(invalid_calls == 6 && !dummy);
   CHECK(m.lookup_copy(3, out) == M::Result::ok && out == 31);
-  CHECK(M::error_number(M::Result::ok) == 0);
-  CHECK(M::error_number(M::Result::exists) == EEXIST);
-  CHECK(M::error_number(M::Result::absent) == ENOENT);
-  CHECK(M::error_number(M::Result::full) == E2BIG);
-  CHECK(M::error_number(M::Result::contention) == EAGAIN);
-  CHECK(M::error_number(M::Result::invalid) == EINVAL);
+  CHECK(m.lookup_copy(4, out) == M::Result::absent);
 }
 
 static void backend_types(){

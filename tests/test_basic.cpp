@@ -82,13 +82,6 @@ int main(){
   CHECK(cnt == 1000);
   CHECK(sum == 500500LL + 5005000LL - 420LL + 4242LL);
 
-  // invalid actor index must fail bounded, never crash
-  CHECK(m->insert(99, 5, 5) == Map::Result::invalid);
-  CHECK(m->erase(99, 5) == Map::Result::invalid);
-  CHECK(m->replace(99, 5, 5) == Map::Result::invalid);
-  bool dummy = false;
-  CHECK(m->upsert(99, 5, 5, &dummy) == Map::Result::invalid);
-
   // struct keys: nested aggregates + fixed arrays
   Map2* m2 = new (backing2) Map2();
   Rec r1{{1, 2}, 3, {4, 5, 6}};
