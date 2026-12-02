@@ -80,8 +80,8 @@ and map metadata.
 Results are `ok / exists / absent / full / contention`. The backend translates
 them to its own error codes (for BPF: `EEXIST / ENOENT / E2BIG / EAGAIN`).
 
-An actor ID `>= MaxThreads` or flags other than 0/1/2 are programming errors and
-call `FLAT_HASH_MAP_ABORT()`, which defaults to `std::abort()`. Define it before
+Flags other than 0/1/2 are a programming error and call
+`FLAT_HASH_MAP_ABORT()`, which defaults to `std::abort()`. Define it before
 including the header to handle them differently; if it returns, the operation
 returns `contention` without changing the map, so retrying it never succeeds.
 
@@ -201,7 +201,8 @@ Entry = { cached_hash, key, value, next_entry_id }
 Bucket links and allocator free IDs are 32-bit indexes (`UINT32_MAX` is empty/end
 for bucket links). Upstream's per-actor cache cursors are pointers. Every
 concurrent mutation actor needs its own index below `MaxThreads`, unique across
-processes. Reads do not need an actor index. Actor indexes can be reused after
+processes; indexes are not checked, and an out-of-range index is undefined
+behavior. Reads do not need an actor index. Actor indexes can be reused after
 the previous owner has finished all operations, with synchronization between
 owners. Before using a cache through another mapping, the map rebases that
 actor's four pointers using a recorded block-array base. This requires no

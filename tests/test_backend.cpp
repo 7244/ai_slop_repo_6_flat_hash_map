@@ -132,16 +132,12 @@ static void collisions_and_contention(){
   int out = -1;
   CHECK(m.lookup_copy(99, out) == M::Result::absent);
   CHECK(out == -1);
-  // Invalid flags or actor IDs call FLAT_HASH_MAP_ABORT and leave the map unchanged.
+  // Invalid flags call FLAT_HASH_MAP_ABORT and leave the map unchanged.
   invalid_calls = 0;
-  m.update(0, 3, 99, 3);
+  bool inserted = false;
+  m.update(0, 4, 99, 3, &inserted);
   m.update(0, 3, 99, 1ULL << 32);
-  m.replace(2, 3, 99);
-  m.insert(2, 4, 99);
-  bool dummy = false;
-  m.upsert(2, 4, 99, &dummy);
-  m.erase(2, 3);
-  CHECK(invalid_calls == 6 && !dummy);
+  CHECK(invalid_calls == 2 && !inserted);
   CHECK(m.lookup_copy(3, out) == M::Result::ok && out == 31);
   CHECK(m.lookup_copy(4, out) == M::Result::absent);
 }
