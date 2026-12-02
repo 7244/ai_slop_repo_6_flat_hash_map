@@ -174,43 +174,8 @@ struct flat_hash_map{
   };
 
   bool read_valid(uint32_t b, uint64_t sequence) const noexcept{
-    return __atomic_load_n(&bucket_sequences[b], __ATOMIC_ACQUIRE) == sequence;
-  }
-
-  template <typename T>
-  static constexpr bool whole_atomic_copy =
-    (sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8) &&
-    alignof(T) >= sizeof(T) && __atomic_always_lock_free(sizeof(T), nullptr);
-
-  template <typename T>
-  static void load_shared(T& dst, const T& src) noexcept{
-    if constexpr(whole_atomic_copy<T>){
-      __atomic_load(&src, &dst, __ATOMIC_ACQUIRE);
-    }else{
-      auto* d = reinterpret_cast<unsigned char*>(&dst);
-      const auto* s = reinterpret_cast<const unsigned char*>(&src);
-      for(size_t i = 0; i < sizeof(T); ++i){
-        d[i] = __atomic_load_n(&s[i], __ATOMIC_ACQUIRE);
-      }
-    }
-  }
-  template <typename T>
-  static void store_shared(T& dst, const T& src) noexcept{
-    if constexpr(whole_atomic_copy<T>){
-      // Clang requires a non-const pointer for this read-only operand.
-      __atomic_store(&dst, const_cast<T*>(&src), __ATOMIC_RELEASE);
-    }else{
-      auto* d = reinterpret_cast<unsigned char*>(&dst);
-      const auto* s = reinterpret_cast<const unsigned char*>(&src);
-      for(size_t i = 0; i < sizeof(T); ++i){
-        __atomic_store_n(&d[i], s[i], __ATOMIC_RELEASE);
-      }
-    }
-  }
-  static bool shared_key_equal(const K& shared, const K& key) noexcept{
-    K snapshot;
-    load_shared(snapshot, shared);
-    return values_equal(snapshot, key);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return __atomic_load_n(&bucket_sequences[b], __ATOMIC_RELAXED) == sequence;
   }
 
   // A failed/changed walk is retried, never reported as a missing key.
@@ -221,7 +186,7 @@ struct flat_hash_map{
         return false;
       }
       const Entry& e = flwb.datas[id];
-      if(__atomic_load_n(&e.cached_hash, __ATOMIC_ACQUIRE) == h && shared_key_equal(e.key, key)){
+      if(__atomic_load_n(&e.cached_hash, __ATOMIC_ACQUIRE) == h && values_equal(e.key, key)){
         return true;
       }
       id = __atomic_load_n(&e.next, __ATOMIC_ACQUIRE);
@@ -276,7 +241,7 @@ struct flat_hash_map{
       }
       V snapshot;
       if(id != EMPTY){
-        load_shared(snapshot, flwb.datas[id].value);
+        copy_slot(snapshot, flwb.datas[id].value);
       }
       if(!read_valid(b, sequence)){
         continue;
@@ -358,9 +323,10 @@ struct flat_hash_map{
     }
 
     Entry& ne = flwb.datas[nid];
+    __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n(&ne.cached_hash, h, __ATOMIC_RELEASE);
-    store_shared(ne.key, key);
-    store_shared(ne.value, value);
+    copy_slot(ne.key, key);
+    copy_slot(ne.value, value);
     __atomic_store_n(&ne.next, id == EMPTY ? bucket_heads[b] : flwb.datas[id].next, __ATOMIC_RELEASE);
     if(id == EMPTY || prev == EMPTY){
       __atomic_store_n(&bucket_heads[b], nid, __ATOMIC_RELEASE);
@@ -418,8 +384,8 @@ struct flat_hash_map{
         }
       }
       if(id != EMPTY){
-        load_shared(key, flwb.datas[id].key);
-        load_shared(value, flwb.datas[id].value);
+        copy_slot(key, flwb.datas[id].key);
+        copy_slot(value, flwb.datas[id].value);
       }
       if(read_valid(b, sequence)){
         return id != EMPTY;
