@@ -219,8 +219,8 @@ struct flat_hash_map{
     }
   }
 
-  template <uint64_t Flags>
-  Result update(uintptr_t ti, const K& key, const V& value, bool* inserted = nullptr) noexcept{
+  template <uint64_t Flags, typename Inserted = decltype(nullptr)>
+  Result update(uintptr_t ti, const K& key, const V& value, Inserted inserted = nullptr) noexcept{
     static_assert(Flags <= 2, "flags must be BPF_ANY (0), BPF_NOEXIST (1) or BPF_EXIST (2)");
 
     uint64_t h = hash_for(key);
@@ -262,7 +262,7 @@ struct flat_hash_map{
     if(id != EMPTY){
       spares[ti].id = id;
     }
-    if(inserted){
+    if constexpr(!std::is_same_v<Inserted, decltype(nullptr)>){
       *inserted = id == EMPTY;
     }
     return Result::ok;
