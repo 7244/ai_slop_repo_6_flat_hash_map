@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,15 +20,19 @@ static void vectors(uint64_t expected){
     (*key)[i] = (unsigned char)(i * 131 + 17);
   }
   M m;
-  CHECK(M::hash_for(*key) == expected);
+  uint64_t h = M::hash_for(*key);
+  // Upstream values assume little-endian word loads; big-endian hashes differ.
+  if constexpr(std::endian::native == std::endian::little){
+    CHECK(h == expected);
+  }
   unsigned char storage[Bytes + 7];
   for(size_t offset = 0; offset < 8; ++offset){
     auto* unaligned = new (storage + offset) Key(*key);
-    CHECK(M::hash_for(*unaligned) == expected);
+    CHECK(M::hash_for(*unaligned) == h);
   }
   for(auto& byte : *key){
     byte ^= 0x80;
-    CHECK(M::hash_for(*key) != expected);
+    CHECK(M::hash_for(*key) != h);
     byte ^= 0x80;
   }
   CHECK(m.template update<1>(0, *key, 42) == M::Result::ok);

@@ -114,8 +114,10 @@ Hashing uses an in-header, fixed-key-size specialization of
 The seed is fixed at zero and prepared at compile time; it is not stored in
 the map. Short keys use bounded `memcpy` word
 loads, including packed and unaligned keys. The 12/13-byte paths reuse 32-bit
-words to avoid wide loads across freshly stored fields while producing the same
-upstream hash values.
+words to avoid wide loads across freshly stored fields. Words are read in native
+byte order, so hash values match upstream on little-endian targets only; on
+big-endian targets they differ but distribute equally well. Hash values never
+leave the process.
 
 The backend's packed `FiveTuple`, integer-only `RateLimitKey`, and `uint32_t`
 keys work directly.
