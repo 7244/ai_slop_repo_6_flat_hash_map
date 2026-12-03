@@ -60,11 +60,15 @@ and map metadata.
 
 ## Operations and backend adaptation
 
-- `update<Flags>(actor, key, value, bool* inserted = nullptr)`: `Flags` matches
+- `update<Flags>(actor, key, value[, bool* inserted])`: `Flags` matches
   BPF and is checked at compile time:
   - `0` (`BPF_ANY`): insert or replace.
   - `1` (`BPF_NOEXIST`): insert only when absent.
   - `2` (`BPF_EXIST`): replace only when present, including at full capacity.
+
+  `inserted` is optional. When omitted, the write is compiled out. When given,
+  it must be a non-null `bool*`; it is not checked at runtime, and is set on
+  `ok` to whether the key was inserted.
 
   A backend receiving flags at runtime dispatches them itself, e.g.
   `switch(flags){ case 0: return m.update<0>(...); ... default: return -EINVAL; }`.
