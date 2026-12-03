@@ -64,9 +64,6 @@ struct flat_hash_map{
   static Word hash_read(const unsigned char* p) noexcept{
     Word word;
     __builtin_memcpy(&word, p, sizeof(word));
-    if constexpr(std::endian::native == std::endian::big){
-      word = std::byteswap(word);
-    }
     return word;
   }
   template <typename T>
