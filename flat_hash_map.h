@@ -44,7 +44,6 @@ struct flat_hash_map{
   uint64_t bucket_sequences[BucketCount];
   uint32_t writer_locks[BucketCount];
   struct alignas(storage_t) Spare{
-    uintptr_t blocks_base;
     uint32_t id;
   }spares[MaxThreads];
 
@@ -223,33 +222,6 @@ struct flat_hash_map{
     }
   }
 
-  void bind_writer(uintptr_t ti) noexcept{
-    uintptr_t base = reinterpret_cast<uintptr_t>(&flwb.blocks);
-    uintptr_t old_base = spares[ti].blocks_base;
-    if(base == old_base){
-      return;
-    }
-    // Only this actor owns these pointers. The old mapping may no longer exist.
-    auto rebase = [base, old_base](uint32_t*& p){
-      p = reinterpret_cast<uint32_t*>(base + (reinterpret_cast<uintptr_t>(p) - old_base));
-    };
-    auto& td = flwb.thread_data[ti];
-    rebase(td.current_block_ptr);
-    rebase(td.block_index_ptr[0]);
-    rebase(td.block_index_ptr[1]);
-    rebase(td.block_size_ptr);
-    spares[ti].blocks_base = base;
-  }
-
-  Result allocate_entry(uintptr_t ti, uint32_t& id) noexcept{
-    bind_writer(ti);
-    id = flwb.consume(ti);
-    if(id == storage_t::invalid){
-      return Result::full;
-    }
-    return Result::ok;
-  }
-
   template <uint64_t Flags>
   Result update(uintptr_t ti, const K& key, const V& value, bool* inserted = nullptr) noexcept{
     static_assert(Flags <= 2, "flags must be BPF_ANY (0), BPF_NOEXIST (1) or BPF_EXIST (2)");
@@ -273,9 +245,9 @@ struct flat_hash_map{
     uint32_t nid;
     uint32_t next = EMPTY;
     if(id == EMPTY){
-      Result r = allocate_entry(ti, nid);
-      if(r != Result::ok){
-        return r;
+      nid = flwb.consume(ti);
+      if(nid == storage_t::invalid){
+        return Result::full;
       }
     }else{
       nid = spares[ti].id;
@@ -312,7 +284,6 @@ struct flat_hash_map{
     if(id == EMPTY){
       return Result::absent;
     }
-    bind_writer(ti);
     __atomic_store_n(link, flwb.datas[id].next, __ATOMIC_RELEASE);
     __atomic_store_n(&bucket_sequences[b], __atomic_load_n(&bucket_sequences[b], __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
     flwb.produce(ti, id);
@@ -373,7 +344,6 @@ struct flat_hash_map{
       writer_locks[i] = 0;
     }
     for(uintptr_t i = 0; i < MaxThreads; ++i){
-      spares[i].blocks_base = reinterpret_cast<uintptr_t>(&flwb.blocks);
       spares[i].id = flwb.consume(i);
     }
   }
