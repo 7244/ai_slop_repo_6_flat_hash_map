@@ -2,8 +2,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
-#include <sys/mman.h>
-#include <unistd.h>
 #include "flat_hash_map.h"
 
 #define CHECK(c) do{ if(!(c)){ std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); std::abort(); } }while(0)
@@ -75,48 +73,6 @@ static void concurrent_recycling(){
   }
 }
 
-static void writer_remapping(){
-  constexpr uint32_t C = 65;
-  using M = flat_hash_map<uint32_t, uint32_t, C, 4>;
-  char path[] = "/tmp/opencode/fhm_writer_views_XXXXXX";
-  int fd = mkstemp(path);
-  CHECK(fd >= 0);
-  CHECK(unlink(path) == 0);
-  CHECK(ftruncate(fd, sizeof(M)) == 0);
-  M* views[2];
-  for(auto& view : views){
-    view = static_cast<M*>(mmap(nullptr, sizeof(M), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
-    CHECK(view != MAP_FAILED);
-  }
-  CHECK(close(fd) == 0);
-  views[0] = new (views[0]) M;
-  unsigned current = 0;
-  auto activate = [&]{
-    CHECK(mprotect(views[current], sizeof(M), PROT_NONE) == 0);
-    current ^= 1;
-    CHECK(mprotect(views[current], sizeof(M), PROT_READ | PROT_WRITE) == 0);
-    return views[current];
-  };
-  for(uintptr_t actor = 0; actor < 4; ++actor){
-    for(uint32_t key = 0; key < C; ++key){
-      CHECK(activate()->update<1>(actor, key, key) == M::Result::ok);
-    }
-    CHECK(count(*views[current]) == C);
-    for(uint32_t key = 0; key < C; ++key){
-      CHECK(activate()->update<2>(actor, key, key + 1) == M::Result::ok);
-      uint32_t value;
-      CHECK(activate()->lookup_copy(key, value) == M::Result::ok && value == key + 1);
-    }
-    for(uint32_t key = 0; key < C; ++key){
-      CHECK(activate()->erase((actor + 1) % 4, key) == M::Result::ok);
-    }
-    CHECK(count(*views[current]) == 0);
-  }
-  for(auto view : views){
-    CHECK(munmap(view, sizeof(M)) == 0);
-  }
-}
-
 template <uintptr_t C, uintptr_t T, uintptr_t D>
 static void idle_caches(){
   using M = flat_hash_map<uint32_t, uint32_t, C, T, D>;
@@ -147,7 +103,6 @@ static void idle_caches(){
 
 int main(){
   independent_buckets();
-  writer_remapping();
   concurrent_recycling<1, 8, 4>();
   concurrent_recycling<31, 4, 4>();
   concurrent_recycling<65, 8, 1>();

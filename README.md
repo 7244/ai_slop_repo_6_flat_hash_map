@@ -1,9 +1,9 @@
 # flat hash map
 
-Fixed-capacity concurrent hash map for shared memory, header-only gnu++23.
-It uses index-linked bucket chains and embedded `flwb` storage, with no heap
-allocations. The map rebinds upstream allocator cache pointers when a writer
-uses a different shared-memory mapping.
+Fixed-capacity concurrent hash map for threads of one process, header-only
+gnu++23. It uses index-linked bucket chains and embedded `flwb` storage, with no
+heap allocations. The map object must stay at one address while in use: `flwb`
+keeps absolute pointers in its per-actor caches.
 
 ## Dependency and editable files
 
@@ -27,8 +27,8 @@ make -C tests test
 using Map = flat_hash_map<MyKey, MyVal,
   /*Capacity*/ 60000, /*MaxThreads*/ 8>;
 
-// One creator, on fresh shared memory, before publishing it to attachers:
-Map* map = new (shared_memory) Map;
+// Construct once, before sharing it with other threads:
+Map* map = new Map;   // or a static/placement-new object; it is large
 
 auto r = map->update<1>(actor, key, value);   // BPF_NOEXIST
 MyVal* p = map->lookup(key);       // nullptr only when absent
@@ -118,8 +118,7 @@ words to avoid wide loads across freshly stored fields while producing the same
 upstream hash values.
 
 The backend's packed `FiveTuple`, integer-only `RateLimitKey`, and `uint32_t`
-keys work directly. Pointers inside keys or values remain the caller's
-responsibility when mapping at different addresses.
+keys work directly.
 
 Key/value arguments must remain stable for the duration of an operation.
 Keys stored in the map are immutable while published.
@@ -127,7 +126,7 @@ Keys stored in the map are immutable while published.
 ## Synchronization and pointer lifetime
 
 `lookup`, `lookup_copy`, and iteration acquire **no locks** and perform **no
-writes to shared memory**. They optimistically traverse atomic bucket heads,
+writes to map memory**. They optimistically traverse atomic bucket heads,
 hashes, key bytes, and links, accepting a result only when the bucket's 64-bit
 mutation counter is unchanged between the start and end of the read. The
 counter is also checked before each chain step, so a walk that strays into a
@@ -159,7 +158,7 @@ For reuse, the old unlink precedes new slot initialization through `flwb`'s
 block exchange or the actor's exclusive ownership of its cache/spare. A reader
 holding an old index that observes newly initialized bytes must therefore reject
 the old bucket sequence. No pointer/entry reclamation domain is needed for
-traversal because the entry array is never freed while the map is attached.
+traversal because the entry array is never freed while the map is in use.
 Concurrent plain copies of a slot being rewritten are formally a C++ data race;
 the map relies on GCC/Clang behavior on supported targets, as typical seqlocks
 do. ThreadSanitizer reports these by design and is not part of verification.
@@ -193,20 +192,17 @@ bucket_heads[BucketCount] -> Entry IDs
 bucket_sequences[BucketCount] mutation counter, +1 per completed write
 writer_locks[BucketCount] one writer per bucket, independent across buckets
 flwb<Entry>              preallocated entries + per-actor allocation/recycling
-spares[MaxThreads]       replacement Entry ID + allocator mapping base per actor
+spares[MaxThreads]       replacement Entry ID per actor, one cache line each
 
 Entry = { cached_hash, key, value, next_entry_id }
 ```
 
 Bucket links and allocator free IDs are 32-bit indexes (`UINT32_MAX` is empty/end
 for bucket links). Upstream's per-actor cache cursors are pointers. Every
-concurrent mutation actor needs its own index below `MaxThreads`, unique across
-processes; indexes are not checked, and an out-of-range index is undefined
-behavior. Reads do not need an actor index. Actor indexes can be reused after
-the previous owner has finished all operations, with synchronization between
-owners. Before using a cache through another mapping, the map rebases that
-actor's four pointers using a recorded block-array base. This requires no
-access to the old mapping and no reader registration or reader writes.
+concurrent mutation actor needs its own index below `MaxThreads`; indexes are
+not checked, and an out-of-range index is undefined behavior. Reads do not need
+an actor index. Actor indexes can be reused after the previous owner has
+finished all operations, with synchronization between owners.
 
 - An insert consumes an ID from `flwb` under the bucket lock. If upstream safe
   consume returns `flwb_t::invalid`, the insert reports `full` without changing
@@ -232,26 +228,22 @@ exhaustion proof of its own. Exchanges still depend on other writers completing
 their ring operations. Do not access or mutate the embedded allocator
 independently.
 
-## Shared-memory lifecycle
+## Lifecycle and targets
 
-Read-only participants may use `PROT_READ` mappings; only writers need
-read/write mappings. Different mapping base addresses are supported by the
-map's writer-cache rebasing, with the original upstream `flwb.h`. The creator
-placement-constructs the map once before publishing it; attachers never construct
-or reinitialize the object. The backend owns segment lifetime,
-layout/build fingerprint validation, and process-death recovery. Lock ownership
-is not recoverable by resetting a lock after a timeout.
+Construct the map once, then share it with other threads of the same process.
+It must not be moved, copied, or used through a second mapping at another
+address. Readers never write map memory, so a reader-only phase may run on
+read-only pages. Lock ownership is not recoverable by resetting a lock after a
+timeout.
 
-Participants use the same template instantiation and build/layout. Supported
-targets must have native lock-free 8/32/64-bit atomics and `__uint128_t`
-(64-bit GCC/Clang targets).
+Supported targets must have native lock-free 8/32/64-bit atomics and
+`__uint128_t` (64-bit GCC/Clang targets).
 
 ## Verification
 
 `make -C tests test` uses Clang by default. The GCC example pins upstream's
 `std::hardware_destructive_interference_size` to the tested 64-byte alignment,
 which also resolves GCC's `-Winterference-size` diagnostic under `-Werror`.
-All participants in a shared map must agree on this alignment and layout.
 Use a separate `BUILD` directory when changing compiler or sanitizer flags:
 
 ```sh
@@ -267,12 +259,9 @@ unaligned hashing, sequential-key distribution and a 4096-key former collision
 family, guaranteed capacity and `full` reporting with idle actors, repeated full-map
 replacement, forced contention, collision-chain mutation, reentrant iteration,
 concurrent copied-value integrity, padding preservation, underaligned/array copies,
-cross-bucket spare reuse, read-only traversal while writer locks are held,
-independent bucket writers, concurrent full-capacity allocation/recycling,
-cache rebasing with the previous mapping inaccessible, capacity races, and
-independently mapped processes doing insert/replace/delete/reuse. Shared-mapping
-tests use temporary files under `/tmp/opencode` (create that directory before
-running elsewhere).
+cross-bucket spare reuse, read-only traversal on read-only pages while writer
+locks are held, independent bucket writers, concurrent full-capacity
+allocation/recycling, and capacity races.
 
 ## Writer benchmarks
 

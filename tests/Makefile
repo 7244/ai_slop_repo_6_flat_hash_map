@@ -12,7 +12,7 @@ BPF_CFLAGS ?= -O2 -g -std=gnu11 -target bpf -mcpu=v3
 PKG_CONFIG ?= pkg-config
 BENCH_LOOKUP_ARGS ?=
 
-TESTS = test_flwb test_basic test_backend test_hash test_atomic_copy test_writers test_concurrent test_churn test_multiproc
+TESTS = test_flwb test_basic test_backend test_hash test_atomic_copy test_writers test_concurrent test_churn
 
 .PHONY: all test bench bench-hash bench-lookup bench-lookup-flat clean
 
@@ -33,7 +33,6 @@ test: all
 	$(BUILD)/test_writers
 	$(BUILD)/test_concurrent
 	$(BUILD)/test_churn
-	$(BUILD)/test_multiproc
 
 bench: $(BUILD)/bench_writers
 	$(BUILD)/bench_writers alloc

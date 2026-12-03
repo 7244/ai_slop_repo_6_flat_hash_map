@@ -2,8 +2,6 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
-#include <fcntl.h>
-#include <unistd.h>
 #include <sys/mman.h>
 #include "flat_hash_map.h"
 
@@ -125,36 +123,19 @@ int main(){
   }
   CHECK(count(*ms) == live);
 
-  // two mappings of one segment at different addresses (cross-mapping check)
-  char path[] = "/tmp/opencode/fhm_views_XXXXXX";
-  int fd = mkstemp(path);
-  CHECK(fd >= 0);
-  CHECK(ftruncate(fd, (off_t)bytes) == 0);
-  void* v1 = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  void* v2 = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  CHECK(v1 != MAP_FAILED && v2 != MAP_FAILED && v1 != v2);
-  std::printf("views: %p vs %p\n", v1, v2);
-  MapSmall* a = new (v1) MapSmall;
-  MapSmall* b = (MapSmall*)v2;
+  // Readers must not write map memory or acquire any writer lock.
+  void* region = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK(region != MAP_FAILED);
+  MapSmall* a = new (region) MapSmall;
   CHECK(a->update<1>(0, 11, 110) == MapSmall::Result::ok);
-  int* pv = b->lookup(11);
-  CHECK(pv && *pv == 110);
-  CHECK(b->update<1>(1, 12, 120) == MapSmall::Result::ok);
-  pv = a->lookup(12);
-  CHECK(pv && *pv == 120);
-  CHECK(b->update<2>(1, 11, 111) == MapSmall::Result::ok);
-  pv = a->lookup(11);
-  CHECK(pv && *pv == 111);
+  CHECK(a->update<1>(1, 12, 120) == MapSmall::Result::ok);
+  CHECK(a->update<2>(1, 11, 111) == MapSmall::Result::ok);
   CHECK(a->erase(0, 12) == MapSmall::Result::ok);
-  CHECK(b->lookup(12) == nullptr);
-
-  // Readers must not write shared memory or acquire any writer lock.
-  void* v3 = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
-  CHECK(v3 != MAP_FAILED);
-  const MapSmall* readonly = (const MapSmall*)v3;
   for(auto& word : a->writer_locks){
     CHECK(MapSmall::try_lock(word));
   }
+  CHECK(mprotect(region, bytes, PROT_READ) == 0);
+  const MapSmall* readonly = a;
   CHECK(readonly->lookup(11) && *readonly->lookup(11) == 111);
   CHECK(readonly->lookup(12) == nullptr);
   int copied = -1;
@@ -166,14 +147,11 @@ int main(){
     ++readonly_count;
   });
   CHECK(readonly_count == 1);
+  CHECK(mprotect(region, bytes, PROT_READ | PROT_WRITE) == 0);
   for(auto& word : a->writer_locks){
     MapSmall::unlock(word);
   }
-  munmap(v3, bytes);
-  munmap(v1, bytes);
-  munmap(v2, bytes);
-  close(fd);
-  unlink(path);
+  munmap(region, bytes);
 
   if(failures == 0){
     std::printf("BASIC PASS\n");
