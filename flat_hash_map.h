@@ -170,18 +170,16 @@ struct flat_hash_map{
     return true;
   }
 
-  uint32_t find_locked(uint32_t b, uint64_t h, const K& key, uint32_t& prev) const noexcept{
-    prev = EMPTY;
-    uint32_t id = bucket_heads[b];
-    while(id != EMPTY){
-      const Entry& e = flwb.datas[id];
+  uint32_t* find_locked(uint32_t b, uint64_t h, const K& key) noexcept{
+    uint32_t* link = &bucket_heads[b];
+    while(*link != EMPTY){
+      Entry& e = flwb.datas[*link];
       if(e.cached_hash == h && values_equal(e.key, key)){
         break;
       }
-      prev = id;
-      id = e.next;
+      link = &e.next;
     }
-    return id;
+    return link;
   }
   template <typename T>
   static void copy_slot(T& dst, const T& src) noexcept{
@@ -263,8 +261,8 @@ struct flat_hash_map{
       return Result::contention;
     }
     LockGuard guard(word);
-    uint32_t prev;
-    uint32_t id = find_locked(b, h, key, prev);
+    uint32_t* link = find_locked(b, h, key);
+    uint32_t id = *link;
     if(id != EMPTY && Flags == 1){
       return Result::exists;
     }
@@ -273,6 +271,7 @@ struct flat_hash_map{
     }
 
     uint32_t nid;
+    uint32_t next = EMPTY;
     if(id == EMPTY){
       Result r = allocate_entry(ti, nid);
       if(r != Result::ok){
@@ -280,6 +279,7 @@ struct flat_hash_map{
       }
     }else{
       nid = spares[ti].id;
+      next = flwb.datas[id].next;
     }
 
     Entry& ne = flwb.datas[nid];
@@ -287,12 +287,8 @@ struct flat_hash_map{
     __atomic_store_n(&ne.cached_hash, h, __ATOMIC_RELEASE);
     copy_slot(ne.key, key);
     copy_slot(ne.value, value);
-    __atomic_store_n(&ne.next, id == EMPTY ? bucket_heads[b] : flwb.datas[id].next, __ATOMIC_RELEASE);
-    if(id == EMPTY || prev == EMPTY){
-      __atomic_store_n(&bucket_heads[b], nid, __ATOMIC_RELEASE);
-    }else{
-      __atomic_store_n(&flwb.datas[prev].next, nid, __ATOMIC_RELEASE);
-    }
+    __atomic_store_n(&ne.next, next, __ATOMIC_RELEASE);
+    __atomic_store_n(link, nid, __ATOMIC_RELEASE);
     __atomic_store_n(&bucket_sequences[b], __atomic_load_n(&bucket_sequences[b], __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
     if(id != EMPTY){
       spares[ti].id = id;
@@ -311,17 +307,13 @@ struct flat_hash_map{
       return Result::contention;
     }
     LockGuard guard(word);
-    uint32_t prev;
-    uint32_t id = find_locked(b, h, key, prev);
+    uint32_t* link = find_locked(b, h, key);
+    uint32_t id = *link;
     if(id == EMPTY){
       return Result::absent;
     }
     bind_writer(ti);
-    if(prev == EMPTY){
-      __atomic_store_n(&bucket_heads[b], flwb.datas[id].next, __ATOMIC_RELEASE);
-    }else{
-      __atomic_store_n(&flwb.datas[prev].next, flwb.datas[id].next, __ATOMIC_RELEASE);
-    }
+    __atomic_store_n(link, flwb.datas[id].next, __ATOMIC_RELEASE);
     __atomic_store_n(&bucket_sequences[b], __atomic_load_n(&bucket_sequences[b], __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
     flwb.produce(ti, id);
     return Result::ok;
