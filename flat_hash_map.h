@@ -255,10 +255,10 @@ struct flat_hash_map{
 
     Entry& ne = flwb.datas[nid];
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    __atomic_store_n(&ne.cached_hash, h, __ATOMIC_RELEASE);
+    __atomic_store_n(&ne.cached_hash, h, __ATOMIC_RELAXED);
     copy_slot(ne.key, key);
     copy_slot(ne.value, value);
-    __atomic_store_n(&ne.next, next, __ATOMIC_RELEASE);
+    __atomic_store_n(&ne.next, next, __ATOMIC_RELAXED);
     __atomic_store_n(link, nid, __ATOMIC_RELEASE);
     __atomic_store_n(&buckets[b].sequence, __atomic_load_n(&buckets[b].sequence, __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
     if(id != EMPTY){
