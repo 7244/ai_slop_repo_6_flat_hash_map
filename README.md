@@ -152,14 +152,17 @@ or formal lock-free progress guarantee. Holding a writer lock does not stop
 readers. As with any finite sequence counter, a read must not span a complete
 wrap (2^32 mutations of the same bucket).
 
-Every shared metadata write uses release ordering, and optimistic metadata
-reads use acquire ordering. Key/value bytes are copied and compared with plain
-`memcpy`/`memcmp`; only links, hashes, and counters are atomic, so a reader can
-never follow a torn index. Writers issue a release fence before writing an
-entry, and readers issue an acquire fence before the final counter check, so a
-torn key/value copy always fails validation and is retried. Release-publishing
-an index makes the initialized entry visible. Reading a counter value first
-makes the publication that preceded its increment visible.
+Links and bucket counters are written with release stores, and optimistic
+reads use acquire ordering. A new entry's hash and `next` are relaxed stores
+placed after a release fence; key/value bytes are copied and compared with plain
+`memcpy`/`memcmp`. Only links, hashes, and counters are atomic, so a reader can
+never follow a torn index. The writer's release fence is not for publication
+(the release link store publishes the entry); it makes a reader that still
+holds a recycled slot and sees its new hash or `next` also see the earlier
+counter increment, so its validation fails. Readers issue an acquire fence
+before the final counter check, so a torn key/value copy always fails
+validation and is retried. Reading a counter value first makes the publication
+that preceded its increment visible.
 
 For reuse, the old unlink precedes new slot initialization through `flwb`'s
 block exchange or the actor's exclusive ownership of its cache/spare. A reader
