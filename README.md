@@ -51,8 +51,9 @@ using TunedMap = flat_hash_map<MyKey, MyVal,
 
 `BucketCount` previously preceded `Capacity`; move it to the final position when
 migrating explicit instantiations. Fewer buckets save metadata space but increase
-average collision-chain length and potential writer contention. The three bucket
-arrays use 16 bytes per bucket, excluding surrounding alignment padding.
+average collision-chain length and potential writer contention. Buckets use
+12 bytes each: an 8-byte `{head, sequence}` read by lookups and a separate
+4-byte writer lock, excluding surrounding alignment padding.
 
 Ordinary objects are ready after default construction (`Map map;`); no separate
 initialization call is needed. The constructor initializes the embedded allocator
@@ -133,7 +134,7 @@ Keys stored in the map are immutable while published.
 
 `lookup`, `lookup_copy`, and iteration acquire **no locks** and perform **no
 writes to map memory**. They optimistically traverse atomic bucket heads,
-hashes, key bytes, and links, accepting a result only when the bucket's 64-bit
+hashes, key bytes, and links, accepting a result only when the bucket's 32-bit
 mutation counter is unchanged between the start and end of the read. The
 counter is also checked before each chain step, so a walk that strays into a
 recycled entry stops at the next step. A changed counter causes a retry, never
@@ -149,7 +150,7 @@ waits for a writer, including a paused one. Readers can retry indefinitely
 under continuous writes; this is lockless optimistic reading, not a wait-free
 or formal lock-free progress guarantee. Holding a writer lock does not stop
 readers. As with any finite sequence counter, a read must not span a complete
-wrap (2^64 bucket mutations).
+wrap (2^32 mutations of the same bucket).
 
 Every shared metadata write uses release ordering, and optimistic metadata
 reads use acquire ordering. Key/value bytes are copied and compared with plain
@@ -194,9 +195,9 @@ quadratic, so size the bucket array for the workload.
 ## Storage and capacity accounting
 
 ```text
-bucket_heads[BucketCount] -> Entry IDs
-bucket_sequences[BucketCount] mutation counter, +1 per completed write
-writer_locks[BucketCount] one writer per bucket, independent across buckets
+buckets[BucketCount]     { head Entry ID, 32-bit mutation counter (+1 per write) }
+locks[BucketCount]       one writer per bucket; kept apart so lock traffic does
+                         not evict or invalidate the lines readers use
 flwb<Entry>              preallocated entries + per-actor allocation/recycling
 spares[MaxThreads]       replacement Entry ID per actor, one cache line each
 

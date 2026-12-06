@@ -131,7 +131,7 @@ int main(){
   CHECK(a->update<1>(1, 12, 120) == MapSmall::Result::ok);
   CHECK(a->update<2>(1, 11, 111) == MapSmall::Result::ok);
   CHECK(a->erase(0, 12) == MapSmall::Result::ok);
-  for(auto& word : a->writer_locks){
+  for(auto& word : a->locks){
     CHECK(MapSmall::try_lock(word));
   }
   CHECK(mprotect(region, bytes, PROT_READ) == 0);
@@ -148,7 +148,7 @@ int main(){
   });
   CHECK(readonly_count == 1);
   CHECK(mprotect(region, bytes, PROT_READ | PROT_WRITE) == 0);
-  for(auto& word : a->writer_locks){
+  for(auto& word : a->locks){
     MapSmall::unlock(word);
   }
   munmap(region, bytes);

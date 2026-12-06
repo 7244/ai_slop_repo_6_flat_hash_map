@@ -23,14 +23,14 @@ static void independent_buckets(){
     ++b;
   }
   CHECK(m.update<1>(0, a, 10) == M::Result::ok);
-  CHECK(M::try_lock(m.writer_locks[bucket]));
+  CHECK(M::try_lock(m.locks[bucket]));
   CHECK(m.update<2>(1, a, 11) == M::Result::contention);
   CHECK(m.erase(1, a) == M::Result::contention);
   CHECK(m.update<1>(1, b, 20) == M::Result::ok);
   CHECK(m.update<2>(1, b, 21) == M::Result::ok);
   CHECK(*m.lookup(a) == 10 && *m.lookup(b) == 21);
   CHECK(m.erase(1, b) == M::Result::ok);
-  M::unlock(m.writer_locks[bucket]);
+  M::unlock(m.locks[bucket]);
   CHECK(count(m) == 1);
 }
 

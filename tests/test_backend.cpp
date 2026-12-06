@@ -101,11 +101,11 @@ static void collisions_and_contention(){
   CHECK(m.update<1>(0, 2, 20) == M::Result::ok);
   CHECK(*m.lookup(1) == 11);
 
-  CHECK(M::try_lock(m.writer_locks[0]));
+  CHECK(M::try_lock(m.locks[0]));
   CHECK(m.update<1>(0, 3, 30) == M::Result::contention);
   CHECK(m.update<2>(0, 1, 111) == M::Result::contention);
   CHECK(m.erase(0, 1) == M::Result::contention);
-  M::unlock(m.writer_locks[0]);
+  M::unlock(m.locks[0]);
   CHECK(*m.lookup(1) == 11);
   CHECK(count(m) == 2);
 
