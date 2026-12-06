@@ -1,20 +1,18 @@
 # flat hash map
 
 Fixed-capacity concurrent hash map for threads of one process, header-only
-gnu++23. It uses index-linked bucket chains and embedded `flwb` storage, with no
-heap allocations. The map object must stay at one address while in use: `flwb`
-keeps absolute pointers in its per-actor caches.
+gnu++23. Index-linked bucket chains over embedded `flwb` storage; no heap
+allocations. Readers take no locks and write nothing; writers use per-bucket
+try-locks.
 
 ## Dependency and editable files
 
 **Editable code is limited to `flat_hash_map.h` and `tests/*`. Do not modify
-other code files.** Documentation and dependency ignore rules may be maintained
-in `README.md` and `.gitignore`.
+other code files.** `README.md` and `.gitignore` may also be maintained.
 
-`flwb.h` is an external dependency from [7244/flwb](https://github.com/7244/flwb).
-Use the original upstream header without modifications and keep it in
-`.gitignore`. All hash-map-specific adaptation belongs in `flat_hash_map.h`.
-The tested upstream revision is `6a364d4291400ac39210f1c3049e3dee128e0c75`:
+`flwb.h` is an external dependency from [7244/flwb](https://github.com/7244/flwb),
+used unmodified and kept in `.gitignore`. Tested upstream revision
+`6a364d4291400ac39210f1c3049e3dee128e0c75`:
 
 ```sh
 curl -fL https://raw.githubusercontent.com/7244/flwb/6a364d4291400ac39210f1c3049e3dee128e0c75/flwb.h -o flwb.h
@@ -25,360 +23,225 @@ make -C tests test
 
 ```cpp
 using Map = flat_hash_map<MyKey, MyVal,
-  /*Capacity*/ 60000, /*MaxThreads*/ 8>;
+  /*Capacity*/ 60000, /*MaxThreads*/ 8,
+  /*BlockDivisor*/ 4, /*BucketCount*/ 65536>;   // last two optional
 
-// Construct once, before sharing it with other threads:
-Map* map = new Map;   // or a static/placement-new object; it is large
+Map* map = new Map;   // construct once, then share with other threads
 
 auto r = map->update<1>(actor, key, value);   // BPF_NOEXIST
-MyVal* p = map->lookup(key);       // nullptr only when absent
+MyVal* p = map->lookup(key);                  // nullptr when absent
 MyVal copy;
-r = map->lookup_copy(key, copy);   // ok / absent
-map->iterate([](const MyKey& k, MyVal& copied_value) {});
+r = map->lookup_copy(key, copy);              // ok / absent
+map->iterate([](const MyKey& k, MyVal& copied_value){});
 ```
 
-The bucket count defaults to `std::bit_ceil(Capacity)`, rounding the guaranteed
-live-entry capacity up to a power of two (65,536 buckets in this example).
-`BlockDivisor` defaults to 4 and is passed to upstream as
-`flwb_settings_t::block_total_divisor`. For explicit sizing, the full template
-argument order is:
+- `Capacity`: guaranteed minimum number of live entries.
+- `MaxThreads`: number of writer actor indexes.
+- `BlockDivisor`: passed to upstream as `flwb_settings_t::block_total_divisor`.
+- `BucketCount`: defaults to `std::bit_ceil(Capacity)`. Fewer buckets save
+  memory but lengthen chains and raise writer contention. Each bucket costs 12
+  bytes: an 8-byte `{head, sequence}` read by lookups and a 4-byte writer lock.
 
-```cpp
-using TunedMap = flat_hash_map<MyKey, MyVal,
-  /*Capacity*/ 60000, /*MaxThreads*/ 8,
-  /*BlockDivisor*/ 4, /*BucketCount*/ 2048>;
-```
+The map is ready after construction. It must stay at one address while in use
+(never moved, copied, or accessed through a second mapping), because `flwb`
+keeps absolute pointers in its per-actor caches.
 
-`BucketCount` previously preceded `Capacity`; move it to the final position when
-migrating explicit instantiations. Fewer buckets save metadata space but increase
-average collision-chain length and potential writer contention. Buckets use
-12 bytes each: an 8-byte `{head, sequence}` read by lookups and a separate
-4-byte writer lock, excluding surrounding alignment padding.
+## Operations
 
-Ordinary objects are ready after default construction (`Map map;`); no separate
-initialization call is needed. The constructor initializes the embedded allocator
-and map metadata.
-
-## Operations and backend adaptation
-
-- `update<Flags>(actor, key, value[, bool* inserted])`: `Flags` matches
-  BPF and is checked at compile time:
+- `update<Flags>(actor, key, value[, bool* inserted])`, flags checked at compile
+  time:
   - `0` (`BPF_ANY`): insert or replace.
   - `1` (`BPF_NOEXIST`): insert only when absent.
   - `2` (`BPF_EXIST`): replace only when present, including at full capacity.
 
-  `inserted` is optional. When omitted, the write is compiled out. When given,
-  it must be a non-null `bool*`; it is not checked at runtime, and is set on
-  `ok` to whether the key was inserted.
-
-  A backend receiving flags at runtime dispatches them itself, e.g.
+  If `inserted` is omitted, its write is compiled out. If given, it must be
+  non-null (not checked); on `ok` it says whether the key was inserted. A
+  backend with runtime flags dispatches itself, e.g.
   `switch(flags){ case 0: return m.update<0>(...); ... default: return -EINVAL; }`.
-  In templated code, write `m.template update<1>(...)`.
+  Templated code needs `m.template update<1>(...)`.
 - `erase(actor, key)`: delete or report absent.
-- `lookup(key)`: return a value pointer; const overload returns `const V*`.
-- `lookup_copy(key, out)`: sequence-validated copy straight into `out`. Read
-  `out` only after `ok`; on `absent` it may hold bytes from an attempt that
-  was retried due to a concurrent write.
-- `iterate(callback)`: weakly consistent enumeration of **copies**, with at
-  most `slot_capacity()` callbacks.
-- `slot_capacity()`: the physical slot count, including allocator overhead and
-  replacement reserves. `Capacity` is the guaranteed minimum number of live
-  entries; inserts can succeed beyond it until the allocator reports exhaustion.
-  The map keeps no element count; callers needing one can count via `iterate`
-  when quiescent or track it themselves.
+- `lookup(key)`: value pointer, `const V*` on a const map (see pointer lifetime).
+- `lookup_copy(key, out)`: validated copy straight into `out`. Read `out` only
+  after `ok`; after `absent` it may hold bytes from a retried attempt.
+- `iterate(callback)`: weakly consistent enumeration of copies.
+- `slot_capacity()`: physical slot count, including allocator overhead and
+  replacement reserves. Inserts may succeed beyond `Capacity` until the
+  allocator is exhausted.
 
-Results are `ok / exists / absent / full / contention`. The backend translates
-them to its own error codes (for BPF: `EEXIST / ENOENT / E2BIG / EAGAIN`).
+The map keeps no element count; count with `iterate` when quiescent or track it
+yourself.
 
-Mutations use try-locks: contention returns `contention`, with membership,
-values, and output arguments unchanged. `full` means upstream safe consume
-reported allocator exhaustion (never before `Capacity` live entries), never
-merely lock contention. The backend must retry contention
-where its callers require a completed operation; it must not treat contention
-as an existing key, a missing key, or exhausted capacity.
+Results are `ok / exists / absent / full / contention`; a BPF backend maps them
+to `0 / EEXIST / ENOENT / E2BIG / EAGAIN`. `contention` means the bucket's
+writer lock was busy and nothing changed (membership, values, and `inserted`).
+Retry it where a completed operation is required; never treat it as exists,
+absent, or full. `full` means upstream safe consume reported exhaustion, never
+before `Capacity` live entries.
 
-Each bucket has its own writer lock.
-Allocation and recycling call upstream `consume` / `produce`, with
-`implement_safe_consume` enabled. These usually access only the actor's cache;
-whole-block exchanges use the upstream atomic rings and may spin behind another
-writer's unfinished exchange. The map has no capacity reservation of its own.
-`contention` reports a busy bucket lock; there is no global allocation or
-block-exchange lock.
+Every concurrent writer needs its own actor index below `MaxThreads`. Indexes
+are not checked; an out-of-range index is undefined behavior. An index may be
+reused once its previous owner has finished, with synchronization between
+owners. Readers need no index.
 
 ## Keys and values
 
 `K` and `V` must be trivially copyable and default constructible; fixed arrays
-are supported. Keys are hashed and compared by their **entire object bytes**,
-matching BPF hash-map key identity, including padding. Initialize padding
-consistently or use padding-free keys. Copying key representations with
-`memcpy` preserves their identity. Floating-point keys are bitwise as well:
-`+0` and `-0` differ, and identical NaN representations match.
+work. Keys are hashed and compared by their **entire object bytes**, including
+padding, matching BPF key identity: initialize padding consistently, `+0` and
+`-0` differ, identical NaN bytes match. Key/value arguments must stay stable
+during an operation, and stored keys never change while published.
 
-Hashing uses an in-header, fixed-key-size specialization of
-[rapidhash V3 Nano](https://github.com/Nicoshev/rapidhash/tree/1ae7842f59f25929a338e5a76e3fa350673e48e1).
-The seed is fixed at zero and prepared at compile time; it is not stored in
-the map. Short keys use bounded `memcpy` word
-loads, including packed and unaligned keys. The 12/13-byte paths reuse 32-bit
-words to avoid wide loads across freshly stored fields. Words are read in native
-byte order, so hash values match upstream on little-endian targets only; on
-big-endian targets they differ but distribute equally well. Hash values never
-leave the process.
+Hashing is an in-header, fixed-key-size specialization of
+[rapidhash V3 Nano](https://github.com/Nicoshev/rapidhash/tree/1ae7842f59f25929a338e5a76e3fa350673e48e1)
+with a compile-time seed of zero. Short keys use bounded `memcpy` word loads, so
+packed and unaligned keys work; 12/13-byte keys reuse 32-bit words to avoid wide
+loads across freshly stored fields. Words are read in native byte order: values
+match upstream on little-endian targets and differ (with equal quality) on
+big-endian ones. Hash values never leave the process.
 
-The backend's packed `FiveTuple`, integer-only `RateLimitKey`, and `uint32_t`
-keys work directly.
+## Synchronization
 
-Key/value arguments must remain stable for the duration of an operation.
-Keys stored in the map are immutable while published.
+Readers (`lookup`, `lookup_copy`, `iterate`) take **no locks** and **write no map
+memory**. They walk the chain optimistically and accept a result only if the
+bucket's 32-bit mutation counter is the same at the start and end. The counter is
+also checked before every chain step, so a walk that strays into a recycled
+entry stops at once. A change causes a retry, never a false miss. Readers never
+wait for writers, not even a paused one, but can retry indefinitely under
+continuous writes (lockless, not wait-free). A single read must not span 2^32
+writes to its bucket.
 
-## Synchronization and pointer lifetime
+Each write makes exactly one shared link store (head or `next`), then increments
+the bucket counter once, before the old slot can be recycled. Insert and replace
+fully initialize the new entry first; inserts go at the chain tail. A reader thus
+sees the chain either before or after that store, and both are valid.
 
-`lookup`, `lookup_copy`, and iteration acquire **no locks** and perform **no
-writes to map memory**. They optimistically traverse atomic bucket heads,
-hashes, key bytes, and links, accepting a result only when the bucket's 32-bit
-mutation counter is unchanged between the start and end of the read. The
-counter is also checked before each chain step, so a walk that strays into a
-recycled entry stops at the next step. A changed counter causes a retry, never
-a false miss. Only writers acquire bucket locks or use the allocator.
+Memory ordering:
 
-Each write makes exactly one shared link store. Insert and replace fully
-initialize the unpublished entry, then publish its index with one link store;
-deletion unlinks with one link store. After that store the writer increments
-the bucket counter once, before the old slot can be recycled (the replacing
-actor's next spare use, or `produce` for deletion). A reader therefore sees the
-bucket either before or after the link store, both valid chains, and never
-waits for a writer, including a paused one. Readers can retry indefinitely
-under continuous writes; this is lockless optimistic reading, not a wait-free
-or formal lock-free progress guarantee. Holding a writer lock does not stop
-readers. As with any finite sequence counter, a read must not span a complete
-wrap (2^32 mutations of the same bucket).
+- Links and counters use release stores; reader loads of them use acquire.
+- A new entry's hash and `next` are relaxed stores after a release fence. The
+  fence does not publish the entry (the release link store does). It ensures a
+  reader still holding a recycled slot that sees new hash or `next` values also
+  sees the earlier counter increment, so its validation fails.
+- Keys and values are copied and compared with plain `memcpy`/`memcmp`; only
+  links, hashes, and counters are atomic, so an index is never torn. Readers
+  issue an acquire fence before the final counter check, so a torn copy always
+  fails validation.
+- Concurrent plain copies of a slot being rewritten are formally a C++ data race.
+  The map relies on GCC/Clang behavior on supported targets, as typical seqlocks
+  do. ThreadSanitizer reports these by design and is not used.
 
-Links and bucket counters are written with release stores, and optimistic
-reads use acquire ordering. A new entry's hash and `next` are relaxed stores
-placed after a release fence; key/value bytes are copied and compared with plain
-`memcpy`/`memcmp`. Only links, hashes, and counters are atomic, so a reader can
-never follow a torn index. The writer's release fence is not for publication
-(the release link store publishes the entry); it makes a reader that still
-holds a recycled slot and sees its new hash or `next` also see the earlier
-counter increment, so its validation fails. Readers issue an acquire fence
-before the final counter check, so a torn key/value copy always fails
-validation and is retried. Reading a counter value first makes the publication
-that preceded its increment visible.
+Recycling needs no reclamation scheme: the unlink always precedes reuse, through
+`flwb`'s block exchange or the actor's own cache/spare, and entries are never
+freed while the map exists.
 
-For reuse, the old unlink precedes new slot initialization through `flwb`'s
-block exchange or the actor's exclusive ownership of its cache/spare. A reader
-holding an old index that observes newly initialized bytes must therefore reject
-the old bucket sequence. No pointer/entry reclamation domain is needed for
-traversal because the entry array is never freed while the map is in use.
-Concurrent plain copies of a slot being rewritten are formally a C++ data race;
-the map relies on GCC/Clang behavior on supported targets, as typical seqlocks
-do. ThreadSanitizer reports these by design and is not part of verification.
+**Pointer lifetime.** A `lookup()` pointer stays a valid address, but its
+contents can change after replace, erase, and reuse, and can then show another
+key's value. There is no grace period. In-place writes through such a pointer
+bypass the counter, so `lookup_copy` and `iterate` may see them torn even when
+they are atomic; the caller synchronizes those.
 
-Returned pointers retain an allocated address, but their contents may change
-after replacement, deletion, and reuse. There is **no read-section or grace-
-period guarantee**. Unsynchronized access through an old pointer can race with
-slot initialization and can observe another key's value. This is the accepted
-`flwb` value-memory contract, not a promise of a race-free C++ value snapshot.
+**Iteration** validates each key/value copy before the callback. The callback
+may reenter the map or throw; changing its copy does not change the map, and
+references to its arguments must not escape (copying them is fine). Each step
+re-finds the previous key and restarts the bucket if it was deleted, so under
+mutation entries may be missed or repeated; there are at most `slot_capacity()`
+callbacks, and a quiescent pass visits every entry once. Long chains make
+iteration quadratic.
 
-`lookup_copy` and iteration validate their copied values against map
-insert/replace/delete operations only. In-place writes through a `lookup()`
-pointer bypass the bucket counter, so a concurrent copy may observe them torn,
-even when the writes are atomic. The caller owns synchronization between such
-writes and copying.
-
-Iteration validates a copied key/value pair before calling the callback,
-without acquiring a lock. The callback may reenter the map or throw;
-changes to its value copy do not update the map. References/pointers to the
-arguments must not escape the callback; copying the arguments into caller-owned
-storage is allowed. Each next step searches for the previous key; if it was
-deleted, traversal restarts that bucket. Under mutation, entries may be missed
-or repeated. There are at most `slot_capacity()` callbacks; a quiescent traversal
-visits every live entry once. Long collision chains can make iteration
-quadratic, so size the bucket array for the workload.
-
-## Storage and capacity accounting
+## Storage and capacity
 
 ```text
-buckets[BucketCount]     { head Entry ID, 32-bit mutation counter (+1 per write) }
-locks[BucketCount]       one writer per bucket; kept apart so lock traffic does
-                         not evict or invalidate the lines readers use
-flwb<Entry>              preallocated entries + per-actor allocation/recycling
-spares[MaxThreads]       replacement Entry ID per actor, one cache line each
-
-Entry = { cached_hash, key, value, next_entry_id }
+buckets[BucketCount]   { head entry ID, 32-bit mutation counter }
+locks[BucketCount]     writer lock per bucket, kept apart from readers' lines
+flwb<Entry>            preallocated entries + per-actor allocation/recycling
+spares[MaxThreads]     replacement entry ID per actor, one cache line each
+Entry                  { cached_hash, key, value, next }
 ```
 
-Bucket links and allocator free IDs are 32-bit indexes (`UINT32_MAX` is empty/end
-for bucket links). Upstream's per-actor cache cursors are pointers. Every
-concurrent mutation actor needs its own index below `MaxThreads`; indexes are
-not checked, and an out-of-range index is undefined behavior. Reads do not need
-an actor index. Actor indexes can be reused after the previous owner has
-finished all operations, with synchronization between owners.
+Links are 32-bit entry IDs; `UINT32_MAX` marks empty/end.
 
-- An insert consumes an ID from `flwb` under the bucket lock. If upstream safe
-  consume returns `flwb_t::invalid`, the insert reports `full` without changing
-  the map; otherwise it publishes the entry.
-- Replacement initializes the actor's spare, publishes it in the old entry's
-  position, and makes the old ID that actor's new spare. It does not
-  allocate, so full-capacity replacement keeps working.
-- Deletion unlinks the entry, increments the bucket counter, returns its ID
-  with `produce`. No reader must finish
-  before the entry is recycled. A required block exchange can spin after unlink;
-  readers can already traverse the updated bucket during that exchange.
-- IDs are never dropped, and there is no retirement queue.
+- **Insert** consumes an ID from `flwb` under the bucket lock. If safe consume
+  returns `flwb_t::invalid`, it reports `full` without changing the map.
+- **Replace** fills the actor's spare, links it where the old entry was, and
+  keeps the old ID as the new spare. It never allocates, so it works when full.
+- **Erase** unlinks, increments the counter, and returns the ID with `produce`.
+  No reader has to finish first. A block exchange may spin after the unlink
+  while readers already see the updated bucket.
 
-Let `T=MaxThreads` and `C=Capacity`. The map instantiates
-`flwb_t<Entry,T,C+T,{.block_total_divisor=BlockDivisor,.implement_safe_consume=true}>`,
-requesting `C` live entries plus one replacement spare per actor. Upstream
-selects the block size and physical slot count, guarantees that `C+T` IDs can be
-consumed, and makes `consume` return `invalid` instead of spinning when fewer
-than `T` full blocks remain shared. The `T` spares are taken at construction, so
-at least `C` inserts succeed; how many more succeed depends on how free IDs are
-distributed among actor caches. The map needs no allocator sizing calculation or
-exhaustion proof of its own. Exchanges still depend on other writers completing
-their ring operations. Do not access or mutate the embedded allocator
-independently.
+With `T=MaxThreads` and `C=Capacity` the map uses
+`flwb_t<Entry,T,C+T,{.block_total_divisor=BlockDivisor,.implement_safe_consume=true}>`:
+`C` live entries plus one spare per actor. Upstream sizes blocks and slots,
+guarantees `C+T` IDs, and makes `consume` return `invalid` instead of spinning
+when fewer than `T` full blocks remain shared. The `T` spares are taken at
+construction, so at least `C` inserts succeed; more may succeed depending on how
+free IDs sit in actor caches. Block exchanges use upstream's atomic rings and
+depend on other writers finishing theirs. Do not touch the embedded allocator
+directly.
 
-## Lifecycle and targets
+Lock ownership is not recoverable by resetting a lock after a timeout.
 
-Construct the map once, then share it with other threads of the same process.
-It must not be moved, copied, or used through a second mapping at another
-address. Readers never write map memory, so a reader-only phase may run on
-read-only pages. Lock ownership is not recoverable by resetting a lock after a
-timeout.
-
-Supported targets must have native lock-free 8/32/64-bit atomics and
-`__uint128_t` (64-bit GCC/Clang targets).
+Supported targets: 64-bit GCC/Clang with native lock-free 8/32/64-bit atomics
+and `__uint128_t`.
 
 ## Verification
 
-`make -C tests test` uses Clang by default. The GCC example pins upstream's
-`std::hardware_destructive_interference_size` to the tested 64-byte alignment,
-which also resolves GCC's `-Winterference-size` diagnostic under `-Werror`.
-Use a separate `BUILD` directory when changing compiler or sanitizer flags:
+`make -C tests test` uses Clang. For GCC, pin upstream's
+`std::hardware_destructive_interference_size` to the tested 64 bytes (this also
+silences `-Winterference-size` under `-Werror`). Use a separate `BUILD`
+directory per compiler or flag set:
 
 ```sh
 make -C tests test CXX=g++ BUILD=build-gcc CXXFLAGS='--param destructive-interference-size=64'
 make -C tests test BUILD=build-asan CXXFLAGS='-g -fsanitize=address,undefined'
 ```
 
-The tests cover allocator behavior, capacity, and safe-consume exhaustion with
-full idle-actor caches,
-CRUD/flag/error semantics, bytewise and
-backend key types, upstream hash vectors across short/tail/block boundaries,
-unaligned hashing, sequential-key distribution and a 4096-key former collision
-family, guaranteed capacity and `full` reporting with idle actors, repeated full-map
-replacement, forced contention, collision-chain mutation, reentrant iteration,
-concurrent copied-value integrity, padding preservation, underaligned/array copies,
-cross-bucket spare reuse, read-only traversal on read-only pages while writer
-locks are held, independent bucket writers, concurrent full-capacity
-allocation/recycling, and capacity races.
+The tests cover allocator behavior and safe-consume exhaustion with idle actor
+caches, CRUD/flag semantics, byte-identity and backend key types, upstream hash
+vectors and distribution, unaligned keys, contention, collision-chain mutation,
+reentrant iteration, concurrent copied-value integrity, padding and
+array/underaligned copies, spare reuse, reads on read-only pages while all writer
+locks are held, independent bucket writers, and concurrent full-capacity
+allocation/recycling.
 
-## Writer benchmarks
+## Benchmarks
 
-`make -C tests bench` builds and runs an opt-in benchmark. It pins workers to
-the first available CPUs and reports aggregate operations per second and
-contention retries at 1, 4, and 8 writers (skipping unavailable CPU counts).
-Upstream allocator spins are internal and are not counted as retries.
-Map workloads use 4-, 8-, 12-, and packed 13-byte keys and 24-byte values, with
-replacement-only and erase/insert traffic. Keys are constructed in the timed
-loop to include the cost of hashing freshly written fields.
-Allocator workloads compare unmodified upstream `flwb`
-with a tagged CAS free stack, both for individual allocate/return pairs and
-1024-ID bursts that force
-`flwb` block exchanges. Run binaries sequentially on the same machine when
-comparing builds; timings are workload- and topology-dependent.
+All are opt-in and pin threads to the first available CPUs. When comparing
+header versions, build identical benchmark sources with the same flags, run them
+alternately on one machine, and compare medians.
 
-`make -C tests bench-hash` separately measures hash throughput and successful
-`lookup_copy` operations for 4/8/12/13/24/64-byte keys. It pins execution to the
-first available CPU and uses 8192 precomputed keys, reporting ns/op, Mops/s, and
-a checksum. For before/after comparisons, compile identical benchmark sources
-against each header version with the same flags, alternate sequential runs,
-discard a warmup run, and compare medians. Hash throughput is not single-call
-latency; the map benchmarks capture the additional traversal and mutation costs.
+- `make -C tests bench`: writer throughput and contention retries at 1/4/8
+  writers. Map workloads use 4/8/12/packed-13-byte keys with 24-byte values,
+  replace-only and erase/insert, building keys inside the timed loop. Allocator
+  workloads compare upstream `flwb` with a tagged CAS free stack, for single
+  allocate/return pairs and 1024-ID bursts that force block exchanges.
+- `make -C tests bench-hash`: hash and successful `lookup_copy` cost for
+  4/8/12/13/24/64-byte keys over 8192 precomputed keys.
+- `make -C tests bench-lookup-flat`: native lookup only, no libbpf or
+  privileges. `BENCH_LOOKUP_ARGS='--samples 3 --repeat 256'` gives a short run.
+  A static binary for another machine of the same architecture:
+  `make -C tests BUILD=build-static LDFLAGS=-static build-static/bench_lookup_flat`
+  (needs static libc/libstdc++; avoid `-march=native`).
+- `make -C tests bench-lookup`: compares `lookup()` plus a 4-byte value read
+  against `bpf_map_lookup_elem()` **inside a JIT-compiled BPF program**. Needs
+  libbpf ≥ 1.0 headers/libraries, `pkg-config`, Clang with a BPF target, and
+  permission to load BPF programs. Build, then run with privileges:
 
-## Lookup comparison with kernel eBPF
+  ```sh
+  make -C tests build/bench_lookup build/bench_lookup.bpf.o
+  sudo tests/build/bench_lookup   # --bpf-object FILE, --flat-only
+  ```
 
-`make -C tests bench-lookup` compares `flat_hash_map<uint32_t,uint32_t,...>::lookup()`
-plus a 4-byte value read with `bpf_map_lookup_elem()` **inside a JIT-compiled BPF
-program**, not a userspace map-lookup syscall. It requires libbpf development
-headers/libraries, `pkg-config`, Clang with a BPF target, and permission to load
-BPF programs. Libbpf 1.0 or newer is required. These dependencies are opt-in;
-ordinary tests are unchanged.
-
-Build without running, then launch only the benchmark with suitable privileges:
-
-```sh
-make -C tests build/bench_lookup build/bench_lookup.bpf.o
-sudo tests/build/bench_lookup
-```
-
-The `.bpf.o` file defaults to the executable's directory; override it with
-`--bpf-object FILE`.
-
-### Standalone native lookup benchmark
-
-`bench_lookup_flat` runs only the native lookup benchmark. It shares the workload,
-timing, and validation code with the comparison benchmark, but does not include
-or link libbpf, build/load a BPF object, or require BPF permissions. The original
-comparison executable also retains its `--flat-only` option.
-
-```sh
-make -C tests bench-lookup-flat
-# Short correctness/smoke run:
-make -C tests bench-lookup-flat BENCH_LOOKUP_ARGS='--samples 3 --repeat 256'
-```
-
-Build a fully static executable without running it, then copy just the binary
-to another Linux PC with the same CPU architecture and a compatible kernel:
-
-```sh
-make -C tests BUILD=build-static LDFLAGS=-static build-static/bench_lookup_flat
-# Run on the other PC:
-./bench_lookup_flat
-# Or a shorter run:
-./bench_lookup_flat --samples 3 --repeat 256
-```
-
-The build machine needs static libc and C++ runtime libraries; the destination
-does not need libbpf, shared runtime libraries, or `bench_lookup.bpf.o`. Avoid
-`-march=native` unless the destination supports the build machine's instruction
-set. The default build does not enable it. Use a separate `BUILD` directory when
-changing link/compiler flags so an existing dynamic binary is not reused.
-
-### Workloads and measurements
-
-The benchmark uses 4-byte keys and 4-byte values, one reader, no writers, 8,192
-and 65,536 buckets/max entries, 50% and 100% occupancy, and separate all-hit and
-all-miss workloads. Both maps receive the same insertion order and deterministic,
-shuffled, precomputed query stream; a bijective integer mixer makes hit and miss
-key sets disjoint. The kernel map is ordinary `BPF_MAP_TYPE_HASH`, with default
-preallocation and a random hash seed. The native map retains its normal fixed
-seed and default bucket count. Different hash functions and layouts are part of
-the comparison; repeat entire launches to assess kernel seed variation.
-
-Both paths are pinned to the first available CPU and process 256 queries per
-batch. BPF queries use direct global-data access, with no extra helper call per
-query. The cursor advances between program invocations, visiting the **whole**
-query stream rather than repeatedly timing a tiny subset. Kernel `BPF_PROG_TEST_RUN`
-repeats execution without live-frame flags; programs/maps are never attached or
-pinned, no network traffic is sent, and closing the object releases its FDs.
-No sysctls or resource limits are changed (libbpf's automatic memlock-limit bump
-is disabled). The benchmark refuses unverified/interpreted BPF execution
-and fails explicitly on permission errors rather than inventing comparative results.
-
-The default is one excluded warmup and nine samples of 1,048,576 operations per
-path/case. Native/BPF order and lookup/control order alternate. `--samples N`
-changes the sample count; `--repeat N` changes the number of 256-query batches
-(a positive multiple of 256, at most `INT_MAX`, so every sample covers complete
-query-stream cycles). Checksums, hit counts, and cursor positions are verified
-after every measurement, outside timing.
-
-Output reports median ns/op, Mops/s, lookup minimum/maximum, and separate no-lookup
-controls that read the same keys and expected values. The `bpf/flat` ratio uses
-**raw** medians; greater than one means the native map is faster. Controls are
-diagnostics, not an exact subtractable lookup latency. Native timing uses elapsed
-`steady_clock` time; BPF timing uses the kernel's average program-invocation
-duration divided by 256, excluding syscall/setup and kernel rescheduling gaps.
-These are warmed, amortized throughput measurements, not single-call latency or
-performance under concurrent mutation. CPU/kernel/compiler/libbpf versions and
-JIT code sizes are printed for reproducibility.
+The lookup benchmarks use 4-byte keys and values, one reader and no writers,
+8,192 and 65,536 buckets, 50% and 100% occupancy, and separate all-hit and
+all-miss streams. Both maps get the same insertion order and the same shuffled,
+precomputed queries (disjoint hit/miss key sets); the kernel map is a
+preallocated `BPF_MAP_TYPE_HASH` with a random seed. Queries run in batches of
+256 and walk the whole stream. The default is one warmup plus nine samples of
+1,048,576 lookups per case (`--samples N`; `--repeat N` batches, a positive
+multiple of 256). Checksums, hit counts, and cursors are verified outside
+timing. Output gives median ns/op, Mops/s, min/max, and a no-lookup control; the
+`bpf/flat` ratio uses raw medians (above one means the native map is faster).
+BPF time is the kernel's average invocation time divided by 256. The benchmark
+never attaches programs, sends traffic, changes sysctls or limits, or accepts
+interpreted BPF, and fails on permission errors. These are warmed throughput
+numbers, not single-call latency or performance under concurrent writes.
