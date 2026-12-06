@@ -40,9 +40,11 @@ struct flat_hash_map{
     flwb_settings_t{.block_total_divisor = BlockDivisor, .implement_safe_consume = true}>;
 
   storage_t flwb;
-  uint32_t bucket_heads[BucketCount];
-  uint64_t bucket_sequences[BucketCount];
-  uint32_t writer_locks[BucketCount];
+  struct Bucket{
+    uint32_t head = EMPTY;
+    uint32_t sequence = 0;
+  }buckets[BucketCount];
+  uint32_t locks[BucketCount] = {};
   struct alignas(storage_t) Spare{
     uint32_t id;
   }spares[MaxThreads];
@@ -147,12 +149,12 @@ struct flat_hash_map{
 
   bool read_valid(uint32_t b, uint64_t sequence) const noexcept{
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    return __atomic_load_n(&bucket_sequences[b], __ATOMIC_RELAXED) == sequence;
+    return __atomic_load_n(&buckets[b].sequence, __ATOMIC_RELAXED) == sequence;
   }
 
   // A failed/changed walk is retried, never reported as a missing key.
   bool find_read(uint32_t b, uint64_t h, const K& key, uint64_t sequence, uint32_t& id) const noexcept{
-    id = __atomic_load_n(&bucket_heads[b], __ATOMIC_ACQUIRE);
+    id = __atomic_load_n(&buckets[b].head, __ATOMIC_ACQUIRE);
     while(id != EMPTY){
       if(!read_valid(b, sequence)){
         return false;
@@ -167,7 +169,7 @@ struct flat_hash_map{
   }
 
   uint32_t* find_locked(uint32_t b, uint64_t h, const K& key) noexcept{
-    uint32_t* link = &bucket_heads[b];
+    uint32_t* link = &buckets[b].head;
     while(*link != EMPTY){
       Entry& e = flwb.datas[*link];
       if(e.cached_hash == h && values_equal(e.key, key)){
@@ -189,7 +191,7 @@ struct flat_hash_map{
     uint64_t h = hash_for(key);
     uint32_t b = bucket_of(h);
     for(;;){
-      uint64_t sequence = __atomic_load_n(&bucket_sequences[b], __ATOMIC_ACQUIRE);
+      uint64_t sequence = __atomic_load_n(&buckets[b].sequence, __ATOMIC_ACQUIRE);
       uint32_t id;
       if(!find_read(b, h, key, sequence, id) || !read_valid(b, sequence)){
         continue;
@@ -204,7 +206,7 @@ struct flat_hash_map{
     uint64_t h = hash_for(key);
     uint32_t b = bucket_of(h);
     for(;;){
-      uint64_t sequence = __atomic_load_n(&bucket_sequences[b], __ATOMIC_ACQUIRE);
+      uint64_t sequence = __atomic_load_n(&buckets[b].sequence, __ATOMIC_ACQUIRE);
       uint32_t id;
       if(!find_read(b, h, key, sequence, id)){
         continue;
@@ -225,7 +227,7 @@ struct flat_hash_map{
 
     uint64_t h = hash_for(key);
     uint32_t b = bucket_of(h);
-    auto& word = writer_locks[b];
+    auto& word = locks[b];
     if(!try_lock(word)){
       return Result::contention;
     }
@@ -258,7 +260,7 @@ struct flat_hash_map{
     copy_slot(ne.value, value);
     __atomic_store_n(&ne.next, next, __ATOMIC_RELEASE);
     __atomic_store_n(link, nid, __ATOMIC_RELEASE);
-    __atomic_store_n(&bucket_sequences[b], __atomic_load_n(&bucket_sequences[b], __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&buckets[b].sequence, __atomic_load_n(&buckets[b].sequence, __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
     if(id != EMPTY){
       spares[ti].id = id;
     }
@@ -271,7 +273,7 @@ struct flat_hash_map{
   Result erase(uintptr_t ti, const K& key) noexcept{
     uint64_t h = hash_for(key);
     uint32_t b = bucket_of(h);
-    auto& word = writer_locks[b];
+    auto& word = locks[b];
     if(!try_lock(word)){
       return Result::contention;
     }
@@ -282,15 +284,15 @@ struct flat_hash_map{
       return Result::absent;
     }
     __atomic_store_n(link, flwb.datas[id].next, __ATOMIC_RELEASE);
-    __atomic_store_n(&bucket_sequences[b], __atomic_load_n(&bucket_sequences[b], __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&buckets[b].sequence, __atomic_load_n(&buckets[b].sequence, __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
     flwb.produce(ti, id);
     return Result::ok;
   }
 
   bool next_copy(uint32_t b, const K* previous, K& key, V& value) const noexcept{
     for(;;){
-      uint64_t sequence = __atomic_load_n(&bucket_sequences[b], __ATOMIC_ACQUIRE);
-      uint32_t id = __atomic_load_n(&bucket_heads[b], __ATOMIC_ACQUIRE);
+      uint64_t sequence = __atomic_load_n(&buckets[b].sequence, __ATOMIC_ACQUIRE);
+      uint32_t id = __atomic_load_n(&buckets[b].head, __ATOMIC_ACQUIRE);
       if(previous){
         uint32_t p;
         if(!find_read(b, hash_for(*previous), *previous, sequence, p)){
@@ -335,11 +337,6 @@ struct flat_hash_map{
   }
 
   flat_hash_map() noexcept{
-    for(uintptr_t i = 0; i < BucketCount; ++i){
-      bucket_heads[i] = EMPTY;
-      bucket_sequences[i] = 0;
-      writer_locks[i] = 0;
-    }
     for(uintptr_t i = 0; i < MaxThreads; ++i){
       spares[i].id = flwb.consume(i);
     }
