@@ -61,6 +61,50 @@ static void idle_cache_capacity(){
   CHECK(pool.consume(0) == Pool::invalid);
 }
 
+// The map takes one spare per actor with consume_unsafe, then hands each replaced
+// ID to rotate and keeps the result as the spare. rotate must never return
+// invalid or an ID that is still held, even when safe consume reports exhaustion.
+template <uintptr_t C, uintptr_t T, uintptr_t D>
+static void rotate_contract(){
+  using Pool = flwb_t<uint64_t, T, C, flwb_settings_t{.block_total_divisor = D}>;
+  Pool pool;
+  bool held[Pool::data_amount]{};
+  uint32_t ids[Pool::data_amount];
+  uintptr_t n = 0;
+  auto take = [&](uint32_t id){
+    CHECK(id < Pool::data_amount);
+    if(id < Pool::data_amount){
+      CHECK(!held[id]);
+      held[id] = true;
+      ids[n++] = id;
+    }
+  };
+  for(uintptr_t actor = 0; actor < T; ++actor){
+    take(pool.consume_unsafe(actor));
+  }
+  while(n < Pool::data_amount){
+    auto id = pool.consume(0);
+    if(id == Pool::invalid){
+      break;
+    }
+    take(id);
+  }
+  CHECK(n >= C);
+  for(int pass = 0; pass < 3; ++pass){
+    for(uintptr_t i = 0; i < n; ++i){
+      uint32_t old = ids[i];
+      held[old] = false;
+      uint32_t id = pool.rotate(i % T, old);
+      CHECK(id < Pool::data_amount);
+      if(id < Pool::data_amount){
+        CHECK(!held[id]);
+        held[id] = true;
+        ids[i] = id;
+      }
+    }
+  }
+}
+
 int main(){
   idle_cache_capacity<16, 4, 4>();
   idle_cache_capacity<65, 8, 1>();
@@ -68,6 +112,10 @@ int main(){
   idle_cache_capacity<7, 1, 1>();
   idle_cache_capacity<16, 2, 4>();
   idle_cache_capacity<1, 8, 4>();
+  rotate_contract<16, 4, 4>();
+  rotate_contract<65, 8, 1>();
+  rotate_contract<7, 1, 1>();
+  rotate_contract<1, 8, 4>();
 
   F* f = new (backing) F();
   std::printf("dpb=%llu da=%llu\n",

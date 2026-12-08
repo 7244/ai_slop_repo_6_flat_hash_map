@@ -12,10 +12,10 @@ other code files.** `README.md` and `.gitignore` may also be maintained.
 
 `flwb.h` is an external dependency from [7244/flwb](https://github.com/7244/flwb),
 used unmodified and kept in `.gitignore`. Tested upstream revision
-`6a364d4291400ac39210f1c3049e3dee128e0c75`:
+`afb60c53411d944a57d5ec2e6fc60fd2d859e6b7`:
 
 ```sh
-curl -fL https://raw.githubusercontent.com/7244/flwb/6a364d4291400ac39210f1c3049e3dee128e0c75/flwb.h -o flwb.h
+curl -fL https://raw.githubusercontent.com/7244/flwb/afb60c53411d944a57d5ec2e6fc60fd2d859e6b7/flwb.h -o flwb.h
 make -C tests test
 ```
 
@@ -131,8 +131,8 @@ Memory ordering:
   do. ThreadSanitizer reports these by design and is not used.
 
 Recycling needs no reclamation scheme: the unlink always precedes reuse, through
-`flwb`'s block exchange or the actor's own cache/spare, and entries are never
-freed while the map exists.
+`flwb`'s block exchange, the actor's own cache, or the spare returned by
+`rotate`, and entries are never freed while the map exists.
 
 **Pointer lifetime.** A `lookup()` pointer stays a valid address, but its
 contents can change after replace, erase, and reuse, and can then show another
@@ -163,7 +163,9 @@ Links are 32-bit entry IDs; `UINT32_MAX` marks empty/end.
 - **Insert** consumes an ID from `flwb` under the bucket lock. If safe consume
   returns `flwb_t::invalid`, it reports `full` without changing the map.
 - **Replace** fills the actor's spare, links it where the old entry was, and
-  keeps the old ID as the new spare. It never allocates, so it works when full.
+  hands the old ID to upstream `rotate`, keeping the returned ID as the new
+  spare (currently the same ID; a future `flwb` may return one that has been
+  free longer). It never allocates, so it works when full.
 - **Erase** unlinks, increments the counter, and returns the ID with `produce`.
   No reader has to finish first. A block exchange may spin after the unlink
   while readers already see the updated bucket.
@@ -173,7 +175,8 @@ With `T=MaxThreads` and `C=Capacity` the map uses
 `C` live entries plus one spare per actor. Upstream sizes blocks and slots,
 guarantees `C+T` IDs, and makes `consume` return `invalid` instead of spinning
 when fewer than `T` full blocks remain shared. The `T` spares are taken at
-construction, so at least `C` inserts succeed; more may succeed depending on how
+construction with `consume_unsafe` (each from its actor's initial cache, so it
+cannot fail), so at least `C` inserts succeed; more may succeed depending on how
 free IDs sit in actor caches. Block exchanges use upstream's atomic rings and
 depend on other writers finishing theirs. Do not touch the embedded allocator
 directly.
@@ -195,8 +198,8 @@ make -C tests test CXX=g++ BUILD=build-gcc CXXFLAGS='--param destructive-interfe
 make -C tests test BUILD=build-asan CXXFLAGS='-g -fsanitize=address,undefined'
 ```
 
-The tests cover allocator behavior and safe-consume exhaustion with idle actor
-caches, CRUD/flag semantics, byte-identity and backend key types, upstream hash
+The tests cover allocator behavior, safe-consume exhaustion with idle actor
+caches, and the `rotate` contract at exhaustion, CRUD/flag semantics, byte-identity and backend key types, upstream hash
 vectors and distribution, unaligned keys, contention, collision-chain mutation,
 reentrant iteration, concurrent copied-value integrity, padding and
 array/underaligned copies, spare reuse, reads on read-only pages while all writer
