@@ -262,7 +262,7 @@ struct flat_hash_map{
     __atomic_store_n(link, nid, __ATOMIC_RELEASE);
     __atomic_store_n(&buckets[b].sequence, __atomic_load_n(&buckets[b].sequence, __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
     if(id != EMPTY){
-      spares[ti].id = id;
+      spares[ti].id = flwb.rotate(ti, id);
     }
     if constexpr(!std::is_same_v<Inserted, decltype(nullptr)>){
       *inserted = id == EMPTY;
@@ -337,8 +337,8 @@ struct flat_hash_map{
   }
 
   flat_hash_map() noexcept{
-    for(uintptr_t i = 0; i < MaxThreads; ++i){
-      spares[i].id = flwb.consume(i);
+    for(auto i = MaxThreads; i--;){
+      spares[i].id = flwb.consume_unsafe(i);
     }
   }
 };
