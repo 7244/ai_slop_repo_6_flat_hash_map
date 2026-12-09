@@ -139,13 +139,6 @@ struct flat_hash_map{
   static void unlock(uint32_t& word) noexcept{
     __atomic_store_n(&word, 0, __ATOMIC_RELEASE);
   }
-  struct LockGuard{
-    uint32_t& word;
-    explicit LockGuard(uint32_t& w) noexcept : word(w){}
-    ~LockGuard(){ unlock(word); }
-    LockGuard(const LockGuard&) = delete;
-    LockGuard& operator=(const LockGuard&) = delete;
-  };
 
   bool read_valid(uint32_t b, uint64_t sequence) const noexcept{
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
@@ -231,13 +224,14 @@ struct flat_hash_map{
     if(!try_lock(word)){
       return Result::contention;
     }
-    LockGuard guard(word);
     uint32_t* link = find_locked(b, h, key);
     uint32_t id = *link;
     if(id != EMPTY && Flags == 1){
+      unlock(word);
       return Result::exists;
     }
     if(id == EMPTY && Flags == 2){
+      unlock(word);
       return Result::absent;
     }
 
@@ -246,6 +240,7 @@ struct flat_hash_map{
     if(id == EMPTY){
       nid = flwb.consume(ti);
       if(nid == storage_t::invalid){
+        unlock(word);
         return Result::full;
       }
     }else{
@@ -261,6 +256,7 @@ struct flat_hash_map{
     __atomic_store_n(&ne.next, next, __ATOMIC_RELAXED);
     __atomic_store_n(link, nid, __ATOMIC_RELEASE);
     __atomic_store_n(&buckets[b].sequence, __atomic_load_n(&buckets[b].sequence, __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
+    unlock(word);
     if(id != EMPTY){
       spares[ti].id = flwb.rotate(ti, id);
     }
@@ -277,14 +273,15 @@ struct flat_hash_map{
     if(!try_lock(word)){
       return Result::contention;
     }
-    LockGuard guard(word);
     uint32_t* link = find_locked(b, h, key);
     uint32_t id = *link;
     if(id == EMPTY){
+      unlock(word);
       return Result::absent;
     }
     __atomic_store_n(link, flwb.datas[id].next, __ATOMIC_RELEASE);
     __atomic_store_n(&buckets[b].sequence, __atomic_load_n(&buckets[b].sequence, __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
+    unlock(word);
     flwb.produce(ti, id);
     return Result::ok;
   }
