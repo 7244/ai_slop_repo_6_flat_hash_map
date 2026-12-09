@@ -34,6 +34,41 @@ static void independent_buckets(){
   CHECK(count(m) == 1);
 }
 
+template <typename M>
+static void check_unlocked(M& m){
+  for(auto& word : m.locks){
+    CHECK(M::try_lock(word));
+    M::unlock(word);
+  }
+}
+
+// Every result path, including early returns, must release the bucket lock.
+static void lock_released_on_every_result(){
+  using M = flat_hash_map<uint32_t, uint32_t, 16, 1, 1, 4>;
+  M m{};
+  CHECK(m.update<1>(0, 1, 10) == M::Result::ok);
+  check_unlocked(m);
+  CHECK(m.update<1>(0, 1, 11) == M::Result::exists);
+  check_unlocked(m);
+  CHECK(m.update<2>(0, 2, 20) == M::Result::absent);
+  check_unlocked(m);
+  CHECK(m.update<0>(0, 1, 12) == M::Result::ok);
+  check_unlocked(m);
+  CHECK(m.erase(0, 2) == M::Result::absent);
+  check_unlocked(m);
+  CHECK(m.erase(0, 1) == M::Result::ok);
+  check_unlocked(m);
+  M::Result r;
+  uint32_t key = 0;
+  while((r = m.update<1>(0, key, key)) == M::Result::ok){
+    ++key;
+  }
+  CHECK(r == M::Result::full);
+  check_unlocked(m);
+  CHECK(m.update<2>(0, 0, 1) == M::Result::ok);
+  check_unlocked(m);
+}
+
 template <uintptr_t C, uintptr_t T, uintptr_t D>
 static void concurrent_recycling(){
   using M = flat_hash_map<uint32_t, uint32_t, C, T, D>;
@@ -103,6 +138,7 @@ static void idle_caches(){
 
 int main(){
   independent_buckets();
+  lock_released_on_every_result();
   concurrent_recycling<1, 8, 4>();
   concurrent_recycling<31, 4, 4>();
   concurrent_recycling<65, 8, 1>();

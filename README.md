@@ -162,13 +162,15 @@ Links are 32-bit entry IDs; `UINT32_MAX` marks empty/end.
 
 - **Insert** consumes an ID from `flwb` under the bucket lock. If safe consume
   returns `flwb_t::invalid`, it reports `full` without changing the map.
-- **Replace** fills the actor's spare, links it where the old entry was, and
-  hands the old ID to upstream `rotate`, keeping the returned ID as the new
-  spare (currently the same ID; a future `flwb` may return one that has been
-  free longer). It never allocates, so it works when full.
-- **Erase** unlinks, increments the counter, and returns the ID with `produce`.
-  No reader has to finish first. A block exchange may spin after the unlink
-  while readers already see the updated bucket.
+- **Replace** fills the actor's spare, links it where the old entry was,
+  increments the counter, releases the bucket lock, and hands the old ID to
+  upstream `rotate`, keeping the returned ID as the new spare (currently the
+  same ID; a future `flwb` may return one that has been free longer). It never
+  allocates, so it works when full.
+- **Erase** unlinks, increments the counter, releases the bucket lock, and
+  returns the ID with `produce`. No reader has to finish first. A block exchange
+  may spin after the unlink, while readers already see the updated bucket and
+  other writers can already lock it.
 
 With `T=MaxThreads` and `C=Capacity` the map uses
 `flwb_t<Entry,T,C+T,{.block_total_divisor=BlockDivisor,.implement_safe_consume=true}>`:
@@ -201,7 +203,7 @@ make -C tests test BUILD=build-asan CXXFLAGS='-g -fsanitize=address,undefined'
 The tests cover allocator behavior, safe-consume exhaustion with idle actor
 caches, and the `rotate` contract at exhaustion, CRUD/flag semantics, byte-identity and backend key types, upstream hash
 vectors and distribution, unaligned keys, contention, collision-chain mutation,
-reentrant iteration, concurrent copied-value integrity, padding and
+reentrant iteration, lock release on every result, concurrent copied-value integrity, padding and
 array/underaligned copies, spare reuse, reads on read-only pages while all writer
 locks are held, independent bucket writers, and concurrent full-capacity
 allocation/recycling.
