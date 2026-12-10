@@ -14,7 +14,7 @@ static void dump_free_ids(const Pool& pool){
   for(uintptr_t actor = 0; actor < Writers; ++actor){
     const auto& td = pool.thread_data[actor];
     uintptr_t cached = td.block_size_ptr - td.current_block_ptr;
-    if(td.current_block_ptr != td.block_index_ptr[0]){
+    if(td.current_block_ptr != td.block_index_ptrs[0]){
       cached += Pool::data_per_block;
     }
     std::printf("writer %zu cached free IDs: %zu\n", actor, cached);

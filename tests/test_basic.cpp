@@ -115,13 +115,16 @@ int main(){
   CHECK(r == MapSmall::Result::full);
   CHECK(live >= SmallCapacity && live <= MapSmall::slot_capacity());
   std::printf("small: live=%llu cap=%llu\n", (unsigned long long)live, (unsigned long long)MapSmall::slot_capacity());
-  for(uintptr_t i = 0; i < 100; ++i){
+  // Erased IDs wait in the actor's produce block until it fills, so only the
+  // Capacity guarantee holds: erase down to Capacity - 100, then refill to it.
+  uintptr_t erased = live - SmallCapacity + 100;
+  for(uintptr_t i = 0; i < erased; ++i){
     CHECK(ms->erase(0, (int)(1000000 + i)) == MapSmall::Result::ok);
   }
   for(uintptr_t i = 0; i < 100; ++i){
     CHECK(ms->update<1>(0, (int)(2000000 + i), (int)i) == MapSmall::Result::ok);
   }
-  CHECK(count(*ms) == live);
+  CHECK(count(*ms) == SmallCapacity);
 
   // Readers must not write map memory or acquire any writer lock.
   void* region = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

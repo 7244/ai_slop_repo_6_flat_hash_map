@@ -37,7 +37,7 @@ struct flat_hash_map{
   };
 
   using storage_t = flwb_t<Entry, MaxThreads, Capacity + MaxThreads,
-    flwb_settings_t{.block_total_divisor = BlockDivisor, .implement_safe_consume = true}>;
+    flwb_settings_t{.block_total_divisor = BlockDivisor, .implement_safe_consume = true, .implement_rotate = true}>;
 
   storage_t flwb;
   struct Bucket{

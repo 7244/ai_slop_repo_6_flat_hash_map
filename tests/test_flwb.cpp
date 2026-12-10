@@ -8,17 +8,22 @@
 static std::atomic<int> failures{0};
 #define CHECK(c) do{ if(!(c)){ std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } }while(0)
 
+// The map's settings: safe consume (the default) and rotate.
+template <uintptr_t C, uintptr_t T, uintptr_t D, bool Rotate = true>
+using pool_t = flwb_t<uint64_t, T, C, flwb_settings_t{.block_total_divisor = D, .implement_rotate = Rotate}>;
+
 constexpr uintptr_t TN = 4;
 constexpr uintptr_t CAP = 20000;
 constexpr uintptr_t DIV = 4;
-using F = flwb_t<uint64_t, TN, CAP, flwb_settings_t{.block_total_divisor = DIV}>;
+using F = pool_t<CAP, TN, DIV>;
 alignas(F) static unsigned char backing[sizeof(F)];
 
-template <uintptr_t C, uintptr_t T, uintptr_t D>
+template <uintptr_t C, uintptr_t T, uintptr_t D, bool Rotate>
 static void idle_cache_capacity(){
-  using Pool = flwb_t<uint64_t, T, C, flwb_settings_t{.block_total_divisor = D}>;
+  using Pool = pool_t<C, T, D, Rotate>;
   Pool pool;
-  // Fill both caches of every other actor, with no outstanding allocations.
+  // Fill both caches of every other actor (with rotate: a full consume block and
+  // a full produce block), with no outstanding allocations.
   for(uintptr_t actor = 1; actor < T; ++actor){
     for(uintptr_t i = 0; i < Pool::data_per_block; ++i){
       auto id = pool.consume(0);
@@ -57,8 +62,37 @@ static void idle_cache_capacity(){
     }
   }
   pool.produce(0, last);
-  CHECK(pool.consume(0) == last);
-  CHECK(pool.consume(0) == Pool::invalid);
+  if constexpr(Rotate){
+    // Produced IDs go to a separate block that is shared only once full, so the
+    // actor's own consume cannot take it back at exhaustion.
+    CHECK(pool.consume(0) == Pool::invalid);
+  }else{
+    CHECK(pool.consume(0) == last);
+    CHECK(pool.consume(0) == Pool::invalid);
+    pool.produce(0, last);
+  }
+  seen[last] = false;
+  uintptr_t held = C + extra - 1;
+  // Return held IDs one at a time; consume may fail only while C are still held.
+  uint32_t next = 0;
+  for(uintptr_t round = 0; round < 4 * Pool::data_amount; ++round){
+    while(!seen[next]){
+      next = (next + 1) % Pool::data_amount;
+    }
+    seen[next] = false;
+    --held;
+    pool.produce(round % T, next);
+    auto id = pool.consume(0);
+    if(id == Pool::invalid){
+      CHECK(held >= C);
+      continue;
+    }
+    CHECK(id < Pool::data_amount && !seen[id]);
+    if(id < Pool::data_amount){
+      seen[id] = true;
+      ++held;
+    }
+  }
 }
 
 // The map takes one spare per actor with consume_unsafe, then hands each replaced
@@ -66,7 +100,7 @@ static void idle_cache_capacity(){
 // invalid or an ID that is still held, even when safe consume reports exhaustion.
 template <uintptr_t C, uintptr_t T, uintptr_t D>
 static void rotate_contract(){
-  using Pool = flwb_t<uint64_t, T, C, flwb_settings_t{.block_total_divisor = D}>;
+  using Pool = pool_t<C, T, D>;
   Pool pool;
   bool held[Pool::data_amount]{};
   uint32_t ids[Pool::data_amount];
@@ -90,6 +124,12 @@ static void rotate_contract(){
     take(id);
   }
   CHECK(n >= C);
+  // At exhaustion actor 0 has an empty consume block and too few shared blocks,
+  // so rotate gives the ID back.
+  {
+    uint32_t old = ids[n - 1];
+    CHECK(pool.rotate(0, old) == old);
+  }
   for(int pass = 0; pass < 3; ++pass){
     for(uintptr_t i = 0; i < n; ++i){
       uint32_t old = ids[i];
@@ -105,17 +145,44 @@ static void rotate_contract(){
   }
 }
 
+// While enough full blocks are shared, rotate returns an ID from the actor's
+// consume block and parks the given one in its produce block, which is shared
+// only once full and then queues behind the other full blocks. In a fresh pool a
+// chain of rotations by one actor therefore never returns an ID it handed in.
+template <uintptr_t C, uintptr_t T, uintptr_t D>
+static void rotate_delays_reuse(){
+  using Pool = pool_t<C, T, D>;
+  static_assert(Pool::data_amount / Pool::data_per_block >= 2 * T + 3);
+  Pool pool;
+  bool returned[Pool::data_amount]{};
+  uint32_t id = pool.consume_unsafe(0);
+  returned[id] = true;
+  for(uintptr_t i = 0; i < 2 * Pool::data_per_block + 1; ++i){
+    uint32_t next = pool.rotate(0, id);
+    CHECK(next < Pool::data_amount && next != id);
+    if(next < Pool::data_amount){
+      CHECK(!returned[next]);
+      returned[next] = true;
+    }
+    id = next;
+  }
+}
+
 int main(){
-  idle_cache_capacity<16, 4, 4>();
-  idle_cache_capacity<65, 8, 1>();
-  idle_cache_capacity<65, 8, 64>();
-  idle_cache_capacity<7, 1, 1>();
-  idle_cache_capacity<16, 2, 4>();
-  idle_cache_capacity<1, 8, 4>();
+  idle_cache_capacity<16, 4, 4, true>();
+  idle_cache_capacity<65, 8, 1, true>();
+  idle_cache_capacity<65, 8, 64, true>();
+  idle_cache_capacity<7, 1, 1, true>();
+  idle_cache_capacity<16, 2, 4, true>();
+  idle_cache_capacity<1, 8, 4, true>();
+  idle_cache_capacity<16, 4, 4, false>();
+  idle_cache_capacity<65, 8, 1, false>();
   rotate_contract<16, 4, 4>();
   rotate_contract<65, 8, 1>();
   rotate_contract<7, 1, 1>();
   rotate_contract<1, 8, 4>();
+  rotate_delays_reuse<4096, 4, 4>();
+  rotate_delays_reuse<65, 8, 1>();
 
   F* f = new (backing) F();
   std::printf("dpb=%llu da=%llu\n",

@@ -12,10 +12,10 @@ other code files.** `README.md` and `.gitignore` may also be maintained.
 
 `flwb.h` is an external dependency from [7244/flwb](https://github.com/7244/flwb),
 used unmodified and kept in `.gitignore`. Tested upstream revision
-`afb60c53411d944a57d5ec2e6fc60fd2d859e6b7`:
+`77da03d3fa8d725db16ebfe5d4a68d33998417d7`:
 
 ```sh
-curl -fL https://raw.githubusercontent.com/7244/flwb/afb60c53411d944a57d5ec2e6fc60fd2d859e6b7/flwb.h -o flwb.h
+curl -fL https://raw.githubusercontent.com/7244/flwb/77da03d3fa8d725db16ebfe5d4a68d33998417d7/flwb.h -o flwb.h
 make -C tests test
 ```
 
@@ -131,8 +131,8 @@ Memory ordering:
   do. ThreadSanitizer reports these by design and is not used.
 
 Recycling needs no reclamation scheme: the unlink always precedes reuse, through
-`flwb`'s block exchange, the actor's own cache, or the spare returned by
-`rotate`, and entries are never freed while the map exists.
+`flwb`'s block exchange or the spare returned by `rotate`, and entries are never
+freed while the map exists.
 
 **Pointer lifetime.** A `lookup()` pointer stays a valid address, but its
 contents can change after replace, erase, and reuse, and can then show another
@@ -164,24 +164,32 @@ Links are 32-bit entry IDs; `UINT32_MAX` marks empty/end.
   returns `flwb_t::invalid`, it reports `full` without changing the map.
 - **Replace** fills the actor's spare, links it where the old entry was,
   increments the counter, releases the bucket lock, and hands the old ID to
-  upstream `rotate`, keeping the returned ID as the new spare (currently the
-  same ID; a future `flwb` may return one that has been free longer). It never
+  upstream `rotate`, keeping the returned ID as the new spare. `rotate` parks
+  the old ID in the actor's produce block and returns one from its consume
+  block, which has been free longer; when that block is empty and fewer than
+  `T` full blocks are shared, it returns the old ID itself. Replace never
   allocates, so it works when full.
 - **Erase** unlinks, increments the counter, releases the bucket lock, and
   returns the ID with `produce`. No reader has to finish first. A block exchange
   may spin after the unlink, while readers already see the updated bucket and
   other writers can already lock it.
 
+With `rotate` enabled, each actor consumes from one cached block and produces
+into another; a produce block is shared only once full. Freed IDs, from erase or
+replace, are therefore never reused by the same actor straight away, not even
+at exhaustion: after `full`, an erase guarantees room for another insert only
+once fewer than `Capacity` entries are live.
+
 With `T=MaxThreads` and `C=Capacity` the map uses
-`flwb_t<Entry,T,C+T,{.block_total_divisor=BlockDivisor,.implement_safe_consume=true}>`:
-`C` live entries plus one spare per actor. Upstream sizes blocks and slots,
-guarantees `C+T` IDs, and makes `consume` return `invalid` instead of spinning
-when fewer than `T` full blocks remain shared. The `T` spares are taken at
-construction with `consume_unsafe` (each from its actor's initial cache, so it
-cannot fail), so at least `C` inserts succeed; more may succeed depending on how
-free IDs sit in actor caches. Block exchanges use upstream's atomic rings and
-depend on other writers finishing theirs. Do not touch the embedded allocator
-directly.
+`flwb_t<Entry,T,C+T,{.block_total_divisor=BlockDivisor,.implement_safe_consume=true,.implement_rotate=true}>`:
+`C` live entries plus one spare per actor. Upstream sizes blocks and slots
+(one extra block for `rotate`), guarantees `C+T` IDs, and makes `consume`
+return `invalid` instead of spinning when fewer than `T` full blocks remain
+shared. The `T` spares are taken at construction with `consume_unsafe` (each
+from its actor's initial cache, so it cannot fail), so at least `C` inserts
+succeed; more may succeed depending on how free IDs sit in actor caches. Block
+exchanges use upstream's atomic rings and depend on other writers finishing
+theirs. Do not touch the embedded allocator directly.
 
 Lock ownership is not recoverable by resetting a lock after a timeout.
 
@@ -201,7 +209,8 @@ make -C tests test BUILD=build-asan CXXFLAGS='-g -fsanitize=address,undefined'
 ```
 
 The tests cover allocator behavior, safe-consume exhaustion with idle actor
-caches, and the `rotate` contract at exhaustion, CRUD/flag semantics, byte-identity and backend key types, upstream hash
+caches and the capacity guarantee under produce/consume churn, the `rotate`
+contract at exhaustion and its delayed reuse, CRUD/flag semantics, byte-identity and backend key types, upstream hash
 vectors and distribution, unaligned keys, contention, collision-chain mutation,
 reentrant iteration, lock release on every result, concurrent copied-value integrity, padding and
 array/underaligned copies, spare reuse, reads on read-only pages while all writer
@@ -217,8 +226,9 @@ alternately on one machine, and compare medians.
 - `make -C tests bench`: writer throughput and contention retries at 1/4/8
   writers. Map workloads use 4/8/12/packed-13-byte keys with 24-byte values,
   replace-only and erase/insert, building keys inside the timed loop. Allocator
-  workloads compare upstream `flwb` with a tagged CAS free stack, for single
-  allocate/return pairs and 1024-ID bursts that force block exchanges.
+  workloads compare upstream `flwb` (with the map's settings) with a tagged CAS
+  free stack, for single allocate/return pairs and 1024-ID bursts that force
+  block exchanges.
 - `make -C tests bench-hash`: hash and successful `lookup_copy` cost for
   4/8/12/13/24/64-byte keys over 8192 precomputed keys.
 - `make -C tests bench-lookup-flat`: native lookup only, no libbpf or
