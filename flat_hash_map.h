@@ -17,7 +17,6 @@ template<
   typename V,
   uintptr_t Capacity,
   uintptr_t MaxThreads,
-  uintptr_t BlockDivisor = 4,
   uintptr_t BucketCount = std::bit_ceil(Capacity),
   flat_hash_map_lru Lru = flat_hash_map_lru::off
 >
@@ -52,8 +51,14 @@ struct flat_hash_map{
     uint32_t next;
   };
 
-  using storage_t = flwb_t<Entry, MaxThreads, Capacity + MaxThreads,
-    flwb_settings_t{.block_total_divisor = BlockDivisor, .implement_safe_consume = true, .implement_rotate = true}>;
+  using storage_t = flwb_t<
+    Entry,
+    MaxThreads,
+    Capacity + MaxThreads,
+    flwb_settings_t{
+      .implement_rotate = true
+    }
+  >;
 
   storage_t flwb;
   struct Bucket{
