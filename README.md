@@ -26,6 +26,10 @@ using Map = flat_hash_map<MyKey, MyVal,
   /*Capacity*/ 60000, /*MaxThreads*/ 8,
   /*BlockDivisor*/ 4, /*BucketCount*/ 65536>;   // last two optional
 
+// Inserts evict near-least-recently-used entries, ~1% at a time, instead of failing.
+using Cache = flat_hash_map<MyKey, MyVal, 60000, 8,
+  /*BlockDivisor*/ 100, /*BucketCount*/ 65536, flat_hash_map_lru::access>;
+
 Map* map = new Map;   // construct once, then share with other threads
 
 auto r = map->update<1>(actor, key, value);   // BPF_NOEXIST
@@ -41,6 +45,9 @@ map->iterate([](const MyKey& k, MyVal& copied_value){});
 - `BucketCount`: defaults to `std::bit_ceil(Capacity)`. Fewer buckets save
   memory but lengthen chains and raise writer contention. Each bucket costs 12
   bytes: an 8-byte `{head, sequence}` read by lookups and a 4-byte writer lock.
+- `Lru`: `flat_hash_map_lru::off` (default), `write` or `access`; see
+  [LRU eviction](#lru-eviction). `off` generates the same code as a map
+  without the parameter.
 
 The map is ready after construction. It must stay at one address while in use
 (never moved, copied, or accessed through a second mapping), because `flwb`
@@ -76,12 +83,84 @@ to `0 / EEXIST / ENOENT / E2BIG / EAGAIN`. `contention` means the bucket's
 writer lock was busy and nothing changed (membership, values, and `inserted`).
 Retry it where a completed operation is required; never treat it as exists,
 absent, or full. `full` means upstream safe consume reported exhaustion, never
-before `Capacity` live entries.
+before `Capacity` live entries. LRU maps never return `full`; an insert that
+could not finish its eviction returns `contention` instead. In LRU maps an
+insert's `contention` leaves its own key, value, and `inserted` unchanged, but
+other keys may already have been evicted (see [LRU eviction](#lru-eviction)).
 
 Every concurrent writer needs its own actor index below `MaxThreads`. Indexes
 are not checked; an out-of-range index is undefined behavior. An index may be
 reused once its previous owner has finished, with synchronization between
 owners. Readers need no index.
+
+## LRU eviction
+
+With `Lru` set to `write` or `access`, an insert that finds no free slot
+evicts a batch of the least recently used entries, or nearly the least recently
+used, and then inserts. eBPF's `BPF_MAP_TYPE_LRU_HASH` evicts a small batch the
+same way.
+
+- `write`: inserts and replaces count as uses. Readers stay write-free, but an
+  entry that is only read ages out like an unused one.
+- `access`: as `write`, and `lookup`/`lookup_copy` hits also count, as in eBPF.
+  A hit writes the entry's stamp at most once per clock tick (a CAS that only
+  moves it forward), so a hot entry's stamp line is rarely dirtied. `iterate`
+  never counts. These readers write map memory, so the read-only-pages property
+  below does not hold for `access` maps, and a `const` map is written too.
+
+**Recency** is kept as coarse ticks: a shared clock advances once per
+`bit_floor(Capacity/128)` inserts (1 below 256), counted per actor in batches
+of at most 64. Each slot has a 32-bit stamp in a separate array (4 bytes per
+slot), so entries keep the same layout in every mode and a sweep reads 16
+stamps per cache line. Replace, erase, and eviction mark the old slot dead.
+
+Ticks are 31-bit and compared circularly, so a stamp more than 2^30 ticks old
+would wrap around and read as fresh. To prevent that, the actor that advances
+the clock also checks that tick's share of stamps (one slot per tick below 2^26
+slots) and moves any stamp older than 2^29 ticks forward to exactly 2^29, with a
+CAS that never revives a dead slot. Every slot is checked once per pass of at
+most `min(slot_capacity(), 2^26)` ticks, and at worst two passes apart when the
+32-bit clock word wraps, so no live stamp gets
+older than about 2^29 + 2^27 ticks. All entries that old count as equally
+oldest, which changes nothing for eviction: the threshold sample already lumps
+ages of 1023 ticks and more together.
+
+**One eviction round** runs in the inserting actor after it releases its bucket
+lock. Starting from its own sweep position, it removes entries stamped at or
+before a threshold tick, each one under its bucket lock exactly like `erase`
+(unlink, counter increment, unlock, `produce`). It stops as soon as the actor's
+own allocation succeeds, keeps that ID reserved, and retries the insert once.
+The threshold is an absolute tick, recomputed at most once per tick from a
+strided sample of stamps so that it covers about the oldest two rounds of live
+entries (at most a quarter of them). An evictor holding a stale clock reading
+therefore cannot mistake fresh entries for old ones. If a full lap finds no
+victim, the round takes a newer shared threshold, or else halves the
+threshold's age against a fresh clock reading.
+
+**Batch size.** At exhaustion `flwb` makes IDs allocatable again only a whole
+block at a time, so a round evicts about one block,
+`Capacity / (MaxThreads · BlockDivisor)` entries (at least 1). Rounds in other
+actors run concurrently with no global lock, but each stops at its own
+allocation, so even with every actor evicting at once the shortfall is about
+`MaxThreads` blocks, i.e. `Capacity / BlockDivisor`, **regardless of
+thread count**. Set `BlockDivisor = 100` for batches of about 1%. A larger
+divisor also shrinks `flwb`'s slot overhead but makes block exchanges more
+frequent. A round that evicts two blocks without allocating, or that cannot
+find a victim, returns `contention`. The inserted key is then still absent, but
+the entries this round already evicted stay evicted. A round that does allocate
+still returns `contention` if the bucket lock is busy on the retry; it keeps
+the reserved ID, and its evictions likewise stay.
+
+Eviction is approximate: ticks are coarse, threshold samples are statistical,
+and a reader's stamp can race with recycling and refresh another key. In tests,
+one actor streaming unique keys evicts in insertion order, and entries refreshed
+more often than every few percent of `Capacity` inserts are never evicted.
+
+Only inserts that lack a slot evict. `update<2>`, replaces, `exists`/`absent`
+results, and inserts after erases that left fewer than `Capacity` entries live
+behave as in an `off` map. If the key appeared while an actor was evicting, the
+retry reports `exists` (or replaces, for `update<0>`) after the evictions, and
+the actor keeps its reserved ID (at most one per actor) for its next insert.
 
 ## Keys and values
 
@@ -102,7 +181,7 @@ big-endian ones. Hash values never leave the process.
 ## Synchronization
 
 Readers (`lookup`, `lookup_copy`, `iterate`) take **no locks** and **write no map
-memory**. They walk the chain optimistically and accept a result only if the
+memory** (except LRU stamps in `access` maps). They walk the chain optimistically and accept a result only if the
 bucket's 32-bit mutation counter is the same at the start and end. The counter is
 also checked before every chain step, so a walk that strays into a recycled
 entry stops at once. A change causes a retry, never a false miss. Readers never
@@ -136,7 +215,9 @@ freed while the map exists.
 
 **Pointer lifetime.** A `lookup()` pointer stays a valid address, but its
 contents can change after replace, erase, and reuse, and can then show another
-key's value. There is no grace period. In-place writes through such a pointer
+key's value. There is no grace period. In LRU maps any insert that evicts,
+including the caller's own next insert, can also recycle the slot behind a
+pointer, so every insert must be treated as a possible erase of any key. In-place writes through such a pointer
 bypass the counter, so `lookup_copy` and `iterate` may see them torn even when
 they are atomic; the caller synchronizes those.
 
@@ -155,7 +236,10 @@ buckets[BucketCount]   { head entry ID, 32-bit mutation counter }
 locks[BucketCount]     writer lock per bucket, kept apart from readers' lines
 flwb<Entry>            preallocated entries + per-actor allocation/recycling
 spares[MaxThreads]     replacement entry ID per actor, one cache line each
+                       (LRU modes add reserved ID, sweep position, insert count)
 Entry                  { cached_hash, key, value, next }
+lru (LRU modes only)   clock, insert counter, threshold (own cache lines),
+                       stamps[slot_capacity()]
 ```
 
 Links are 32-bit entry IDs; `UINT32_MAX` marks empty/end.
@@ -215,7 +299,12 @@ vectors and distribution, unaligned keys, contention, collision-chain mutation,
 reentrant iteration, lock release on every result, concurrent copied-value integrity, padding and
 array/underaligned copies, spare reuse, reads on read-only pages while all writer
 locks are held, independent bucket writers, and concurrent full-capacity
-allocation/recycling.
+allocation/recycling. LRU tests cover unchanged `off` layout, insertion-order
+eviction and the live-count floor when streaming, survival of rewritten keys
+(both modes) and of read-only keys (`access` only), unchanged non-inserting
+semantics at exhaustion, stamp ages staying bounded and untouched keys staying
+evictable while the clock runs past full wraps, tiny maps, and concurrent writers with value-checking
+readers at 4 and 32 actors.
 
 ## Benchmarks
 
@@ -231,6 +320,12 @@ alternately on one machine, and compare medians.
   block exchanges.
 - `make -C tests bench-hash`: hash and successful `lookup_copy` cost for
   4/8/12/13/24/64-byte keys over 8192 precomputed keys.
+- `make -C tests bench-lru`: `off` against `write`/`access` LRU at 2^20 entries
+  and 4 actors, with block divisors 4 and 100: inserts below capacity, replaces,
+  hit/skewed/miss lookups, streaming into a full map with 1 and 4 writers (mean
+  and per-insert p50/p99/p99.9/max; `off` erases the oldest key itself), and 2
+  readers beside 2 streaming writers. Needs 4 CPUs;
+  `BENCH_LRU_ARGS='--samples N'` (default 3).
 - `make -C tests bench-lookup-flat`: native lookup only, no libbpf or
   privileges. `BENCH_LOOKUP_ARGS='--samples 3 --repeat 256'` gives a short run.
   A static binary for another machine of the same architecture:

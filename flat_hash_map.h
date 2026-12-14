@@ -5,13 +5,21 @@
 #include <type_traits>
 #include <flwb.h>
 
+// LRU modes evict old entries instead of returning full; access also counts hits.
+enum class flat_hash_map_lru : uint8_t{
+  off,
+  write,
+  access
+};
+
 template<
   typename K,
   typename V,
   uintptr_t Capacity,
   uintptr_t MaxThreads,
   uintptr_t BlockDivisor = 4,
-  uintptr_t BucketCount = std::bit_ceil(Capacity)
+  uintptr_t BucketCount = std::bit_ceil(Capacity),
+  flat_hash_map_lru Lru = flat_hash_map_lru::off
 >
 struct flat_hash_map{
   static_assert(std::is_trivially_copyable_v<K>);
@@ -20,6 +28,7 @@ struct flat_hash_map{
   static_assert(Capacity > 0);
 
   static constexpr uint32_t EMPTY = UINT32_MAX;
+  static constexpr bool lru_enabled = Lru != flat_hash_map_lru::off;
 
   enum class Result : uint8_t{
     ok,
@@ -45,9 +54,46 @@ struct flat_hash_map{
     uint32_t sequence = 0;
   }buckets[BucketCount];
   uint32_t locks[BucketCount] = {};
-  struct alignas(storage_t) Spare{
+  struct LruOff{};
+  struct LruActor{
+    uint32_t reserved = EMPTY;
+    uint32_t hand = 0;
+    uint32_t pending = 0;
+  };
+  struct alignas(storage_t) Spare : std::conditional_t<lru_enabled, LruActor, LruOff>{
     uint32_t id;
   }spares[MaxThreads];
+
+  // LRU stamps are 31-bit clock ticks kept apart from entries, so a sweep reads
+  // 16 per cache line; DEAD marks IDs that are not linked.
+  static constexpr uint32_t DEAD = UINT32_MAX;
+  static constexpr uint32_t tick_mask = 0x7fffffff;
+  static constexpr uintptr_t lru_round = MaxThreads * storage_t::data_per_block;
+  static constexpr uintptr_t lru_interval = Capacity >= 256 ? std::bit_floor(Capacity / 128) : 1;
+  static constexpr uintptr_t lru_flush =
+    lru_interval / MaxThreads == 0 ? 1 : lru_interval / MaxThreads > 64 ? 64 : lru_interval / MaxThreads;
+  static_assert(lru_flush <= lru_interval, "a flush advances the clock by at most one tick");
+  // Ages are only meaningful below half the tick range; past it a stamp wraps
+  // around and reads as fresh. Each tick re-ages a few slots so that a full pass
+  // takes at most 2^26 ticks, and caps their age at 2^29: no live stamp ever gets
+  // older than 2^29 + 2 * 2^26 ticks (two passes when the clock word wraps).
+  static constexpr uint32_t lru_max_age = (tick_mask >> 2) + 1;
+  static constexpr uintptr_t lru_clamp_per_tick = (storage_t::data_amount >> 26) + 1;
+  static_assert(lru_max_age + 2 * (uint64_t(1) << 26) < tick_mask / 2);
+  static constexpr uint32_t lru_bins = 1024;
+  static constexpr uintptr_t lru_samples = [] {
+    uintptr_t s = 32 * Capacity / lru_round;
+    s = s < 1024 ? 1024 : s;
+    return s < storage_t::data_amount ? s : storage_t::data_amount;
+  }();
+  struct LruState{
+    alignas(storage_t) uint32_t clock = 0;
+    alignas(storage_t) uint64_t inserts = 0;
+    alignas(storage_t) uint32_t threshold = DEAD;
+    uint32_t threshold_tick = DEAD;
+    alignas(storage_t) uint32_t stamps[storage_t::data_amount];
+  };
+  [[no_unique_address]] mutable std::conditional_t<lru_enabled, LruState, LruOff> lru;
 
   static constexpr uint64_t hash_secret[3] = {
     0x2d358dccaa6c78a5ULL, 0x8bb84b93962eacc9ULL, 0x4b33a62ed433d4a3ULL
@@ -177,6 +223,165 @@ struct flat_hash_map{
     __builtin_memcpy(&dst, &src, sizeof(T));
   }
 
+  // One shared link store, then one counter increment; the caller unlocks.
+  void unlink_locked(uint32_t b, uint32_t* link, uint32_t id) noexcept{
+    __atomic_store_n(link, flwb.datas[id].next, __ATOMIC_RELEASE);
+    __atomic_store_n(&buckets[b].sequence, __atomic_load_n(&buckets[b].sequence, __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
+  }
+
+  uint32_t lru_now() const noexcept{
+    return __atomic_load_n(&lru.clock, __ATOMIC_RELAXED) & tick_mask;
+  }
+  // Ticks are circular: `a` is at or before `b` when b - a is under half the range.
+  static bool lru_not_after(uint32_t a, uint32_t b) noexcept{
+    return ((b - a) & tick_mask) <= tick_mask / 2;
+  }
+  // A stamp newer than this thread's clock reading is fresh, not ancient.
+  static uint32_t lru_age(uint32_t now, uint32_t stamp) noexcept{
+    return lru_not_after(stamp, now) ? (now - stamp) & tick_mask : 0;
+  }
+  // Eviction compares stamps with an absolute tick, so an evictor holding a stale
+  // clock reading can never mistake fresh entries for old ones.
+  static bool lru_old(uint32_t stamp, uint32_t threshold) noexcept{
+    return stamp != DEAD && lru_not_after(stamp, threshold);
+  }
+  // Stamps a newly linked entry with the current tick, or marks an unlinked one DEAD.
+  void lru_mark(uint32_t id, bool live) noexcept{
+    if constexpr(lru_enabled){
+      __atomic_store_n(&lru.stamps[id], live ? lru_now() : DEAD, __ATOMIC_RELAXED);
+    }
+  }
+  // Moves a live stamp forward at most once per tick; the CAS stops a reader with a
+  // stale clock from moving it back. Touching a recycled slot is harmless.
+  void lru_touch(uint32_t id) const noexcept{
+    if constexpr(Lru == flat_hash_map_lru::access){
+      uint32_t now = lru_now();
+      uint32_t stamp = __atomic_load_n(&lru.stamps[id], __ATOMIC_RELAXED);
+      if(stamp != DEAD && stamp != now && lru_not_after(stamp, now)){
+        __atomic_compare_exchange_n(&lru.stamps[id], &stamp, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+      }
+    }
+  }
+  // Pulls a stamp older than lru_max_age forward to exactly that age. A stamp that
+  // reads as newer than `now` is fresh and left alone; the CAS only moves a live
+  // stamp forward and fails if the slot was marked DEAD or restamped meanwhile.
+  void lru_clamp(uint32_t id, uint32_t now) noexcept{
+    uint32_t stamp = __atomic_load_n(&lru.stamps[id], __ATOMIC_RELAXED);
+    if(stamp != DEAD && lru_age(now, stamp) > lru_max_age){
+      __atomic_compare_exchange_n(&lru.stamps[id], &stamp, (now - lru_max_age) & tick_mask, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    }
+  }
+  // The clock advances once per lru_interval inserts; actors batch their counts.
+  // The actor that advances it re-ages that tick's share of slots.
+  void lru_count_insert(uintptr_t ti) noexcept{
+    auto& actor = spares[ti];
+    if(++actor.pending != lru_flush){
+      return;
+    }
+    actor.pending = 0;
+    uint64_t old = __atomic_fetch_add(&lru.inserts, lru_flush, __ATOMIC_RELAXED);
+    if((old + lru_flush) / lru_interval == old / lru_interval){
+      return;
+    }
+    uint32_t clock = __atomic_add_fetch(&lru.clock, 1, __ATOMIC_RELAXED);
+    uint64_t first = (uint64_t)clock * lru_clamp_per_tick;
+    for(uintptr_t i = 0; i < lru_clamp_per_tick; ++i){
+      lru_clamp((uint32_t)((first + i) % storage_t::data_amount), clock & tick_mask);
+    }
+  }
+  // From a strided sample of stamps, picks the tick at or before which lie about
+  // the oldest two eviction rounds of live entries (at most a quarter of them).
+  uint32_t lru_sample_threshold(uint32_t now) const noexcept{
+    constexpr uintptr_t stride = storage_t::data_amount / lru_samples;
+    uint32_t hist[lru_bins] = {};
+    uint64_t live = 0;
+    for(uintptr_t i = now % stride; i < storage_t::data_amount; i += stride){
+      uint32_t stamp = __atomic_load_n(&lru.stamps[i], __ATOMIC_RELAXED);
+      if(stamp == DEAD){
+        continue;
+      }
+      uint32_t age = lru_age(now, stamp);
+      ++hist[age < lru_bins ? age : lru_bins - 1];
+      ++live;
+    }
+    uint64_t need = live * 2 * lru_round / Capacity;
+    need = need < live / 4 ? need : live / 4;
+    need = need ? need : 1;
+    uint32_t age = lru_bins - 1;
+    uint64_t covered = hist[age];
+    while(covered < need && age){
+      covered += hist[--age];
+    }
+    return (now - age) & tick_mask;
+  }
+  // Recomputed by at most one evictor per tick; others reuse the last result.
+  uint32_t lru_threshold(uint32_t now) noexcept{
+    uint32_t tick = __atomic_load_n(&lru.threshold_tick, __ATOMIC_RELAXED);
+    if(tick != now && __atomic_compare_exchange_n(&lru.threshold_tick, &tick, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)){
+      uint32_t threshold = lru_sample_threshold(now);
+      __atomic_store_n(&lru.threshold, threshold, __ATOMIC_RELAXED);
+      return threshold;
+    }
+    uint32_t threshold = __atomic_load_n(&lru.threshold, __ATOMIC_RELAXED);
+    return threshold != DEAD ? threshold : lru_sample_threshold(now);
+  }
+  // Removes `id` only if it is still linked in its bucket and still old enough.
+  bool lru_try_evict(uintptr_t ti, uint32_t id, uint32_t threshold) noexcept{
+    uint32_t b = bucket_of(__atomic_load_n(&flwb.datas[id].cached_hash, __ATOMIC_RELAXED));
+    auto& word = locks[b];
+    if(!try_lock(word)){
+      return false;
+    }
+    uint32_t* link = &buckets[b].head;
+    while(*link != id && *link != EMPTY){
+      link = &flwb.datas[*link].next;
+    }
+    uint32_t stamp = __atomic_load_n(&lru.stamps[id], __ATOMIC_RELAXED);
+    if(*link != id || !lru_old(stamp, threshold)){
+      unlock(word);
+      return false;
+    }
+    unlink_locked(b, link, id);
+    unlock(word);
+    lru_mark(id, false);
+    flwb.produce(ti, id);
+    return true;
+  }
+  // Evicts from this actor's sweep position until its own consume succeeds, about
+  // one flwb block. Actors may evict at once; each victim is taken under its lock.
+  bool lru_evict(uintptr_t ti) noexcept{
+    auto& actor = spares[ti];
+    uint32_t threshold = lru_threshold(lru_now());
+    uint32_t laps = 0;
+    for(uintptr_t victims = 0;; ++victims){
+      uint32_t nid = flwb.consume(ti);
+      if(nid != storage_t::invalid){
+        actor.reserved = nid;
+        return true;
+      }
+      if(victims == 2 * storage_t::data_per_block){
+        return false;
+      }
+      for(uintptr_t scanned = 1;; ++scanned){
+        uint32_t id = actor.hand;
+        actor.hand = id + 1 == storage_t::data_amount ? 0 : id + 1;
+        if(lru_old(__atomic_load_n(&lru.stamps[id], __ATOMIC_RELAXED), threshold) && lru_try_evict(ti, id, threshold)){
+          break;
+        }
+        // A lap without a victim: adopt a later shared threshold if time has moved,
+        // else halve the threshold's age against a fresh clock reading.
+        if(scanned % storage_t::data_amount == 0){
+          uint32_t now = lru_now();
+          uint32_t shared = lru_threshold(now);
+          if(++laps == 32 || (threshold == now && lru_not_after(shared, threshold))){
+            return false;
+          }
+          threshold = lru_not_after(shared, threshold) ? (now - lru_age(now, threshold) / 2) & tick_mask : shared;
+        }
+      }
+    }
+  }
+
   V* lookup(const K& key) noexcept{
     return const_cast<V*>(static_cast<const flat_hash_map&>(*this).lookup(key));
   }
@@ -192,6 +397,7 @@ struct flat_hash_map{
       if(id == EMPTY){
         return nullptr;
       }
+      lru_touch(id);
       return &flwb.datas[id].value;
     }
   }
@@ -210,7 +416,11 @@ struct flat_hash_map{
       if(!read_valid(b, sequence)){
         continue;
       }
-      return id == EMPTY ? Result::absent : Result::ok;
+      if(id == EMPTY){
+        return Result::absent;
+      }
+      lru_touch(id);
+      return Result::ok;
     }
   }
 
@@ -221,6 +431,7 @@ struct flat_hash_map{
     uint64_t h = hash_for(key);
     uint32_t b = bucket_of(h);
     auto& word = locks[b];
+  [[maybe_unused]] retry:  // at most once, after an eviction that left a reserved ID
     if(!try_lock(word)){
       return Result::contention;
     }
@@ -238,9 +449,21 @@ struct flat_hash_map{
     uint32_t nid;
     uint32_t next = EMPTY;
     if(id == EMPTY){
-      nid = flwb.consume(ti);
+      if constexpr(lru_enabled){
+        nid = spares[ti].reserved;
+        spares[ti].reserved = EMPTY;
+      }
+      if(!lru_enabled || nid == EMPTY){
+        nid = flwb.consume(ti);
+      }
       if(nid == storage_t::invalid){
         unlock(word);
+        if constexpr(lru_enabled){
+          if(lru_evict(ti)){
+            goto retry;
+          }
+          return Result::contention;
+        }
         return Result::full;
       }
     }else{
@@ -254,11 +477,15 @@ struct flat_hash_map{
     copy_slot(ne.key, key);
     copy_slot(ne.value, value);
     __atomic_store_n(&ne.next, next, __ATOMIC_RELAXED);
+    lru_mark(nid, true);
     __atomic_store_n(link, nid, __ATOMIC_RELEASE);
     __atomic_store_n(&buckets[b].sequence, __atomic_load_n(&buckets[b].sequence, __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
     unlock(word);
     if(id != EMPTY){
+      lru_mark(id, false);
       spares[ti].id = flwb.rotate(ti, id);
+    }else if constexpr(lru_enabled){
+      lru_count_insert(ti);
     }
     if constexpr(!std::is_same_v<Inserted, decltype(nullptr)>){
       *inserted = id == EMPTY;
@@ -279,9 +506,9 @@ struct flat_hash_map{
       unlock(word);
       return Result::absent;
     }
-    __atomic_store_n(link, flwb.datas[id].next, __ATOMIC_RELEASE);
-    __atomic_store_n(&buckets[b].sequence, __atomic_load_n(&buckets[b].sequence, __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
+    unlink_locked(b, link, id);
     unlock(word);
+    lru_mark(id, false);
     flwb.produce(ti, id);
     return Result::ok;
   }
@@ -336,6 +563,14 @@ struct flat_hash_map{
   flat_hash_map() noexcept{
     for(auto i = MaxThreads; i--;){
       spares[i].id = flwb.consume_unsafe(i);
+      if constexpr(lru_enabled){
+        spares[i].hand = (uint32_t)(i * storage_t::data_amount / MaxThreads);
+      }
+    }
+    if constexpr(lru_enabled){
+      for(auto& stamp : lru.stamps){
+        stamp = DEAD;
+      }
     }
   }
 };

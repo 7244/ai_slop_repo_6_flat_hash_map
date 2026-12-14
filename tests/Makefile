@@ -11,10 +11,11 @@ BPF_CC ?= clang
 BPF_CFLAGS ?= -O2 -g -std=gnu11 -target bpf -mcpu=v3
 PKG_CONFIG ?= pkg-config
 BENCH_LOOKUP_ARGS ?=
+BENCH_LRU_ARGS ?=
 
-TESTS = test_flwb test_basic test_backend test_hash test_atomic_copy test_writers test_concurrent test_churn
+TESTS = test_flwb test_basic test_backend test_hash test_atomic_copy test_writers test_concurrent test_churn test_lru
 
-.PHONY: all test bench bench-hash bench-lookup bench-lookup-flat clean
+.PHONY: all test bench bench-hash bench-lru bench-lookup bench-lookup-flat clean
 
 all: $(addprefix $(BUILD)/,$(TESTS))
 
@@ -33,6 +34,7 @@ test: all
 	$(BUILD)/test_writers
 	$(BUILD)/test_concurrent
 	$(BUILD)/test_churn
+	$(BUILD)/test_lru
 
 bench: $(BUILD)/bench_writers
 	$(BUILD)/bench_writers alloc
@@ -40,6 +42,9 @@ bench: $(BUILD)/bench_writers
 
 bench-hash: $(BUILD)/bench_hash
 	$(BUILD)/bench_hash
+
+bench-lru: $(BUILD)/bench_lru
+	$(BUILD)/bench_lru $(BENCH_LRU_ARGS)
 
 $(BUILD)/bench_lookup: bench_lookup.cpp bench_lookup_native.h bench_lookup_shared.h ../flwb.h ../flat_hash_map.h | $(BUILD)
 	$(CXX) $(STD) $(WARN) $(OPT) $(INC) $(CXXFLAGS) $$($(PKG_CONFIG) --cflags libbpf) $< -o $@ -pthread $(LDFLAGS) $$($(PKG_CONFIG) --libs libbpf)
