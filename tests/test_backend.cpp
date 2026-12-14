@@ -59,18 +59,21 @@ static void capacity_test(){
       }
       CHECK((uintptr_t)n < M::slot_capacity());
       CHECK(count(m) == (uint64_t)n);
-      CHECK(m.template update<1>(actor, n, 0) == M::Result::full);
-      CHECK(m.template update<1>(actor, 0, 123) == M::Result::exists);
-      CHECK(m.template update<2>(actor, n, 123) == M::Result::absent);
-      bool inserted = true;
-      CHECK(m.template update<0>(actor, n, 123, &inserted) == M::Result::full);
-      CHECK(inserted);
+      typename M::UpdateInfo info{true, 1};
+      CHECK(m.template update<1>(actor, n, 0, &info) == M::Result::full);
+      CHECK(!info.inserted && info.evicted == 0);
+      CHECK(m.template update<1>(actor, 0, 123, &info) == M::Result::exists);
+      CHECK(!info.inserted && info.evicted == 0);
+      CHECK(m.template update<2>(actor, n, 123, &info) == M::Result::absent);
+      CHECK(!info.inserted && info.evicted == 0);
+      CHECK(m.template update<0>(actor, n, 123, &info) == M::Result::full);
+      CHECK(!info.inserted && info.evicted == 0);
       for(int pass = 0; pass < 4; ++pass){
         for(int k = 0; k < n; ++k){
           CHECK(m.template update<2>(actor, k, k + pass) == M::Result::ok);
           CHECK(*m.lookup(k) == k + pass);
-          CHECK(m.template update<0>(actor, k, k + pass + 1, &inserted) == M::Result::ok);
-          CHECK(!inserted);
+          CHECK(m.template update<0>(actor, k, k + pass + 1, &info) == M::Result::ok);
+          CHECK(!info.inserted && info.evicted == 0);
         }
       }
       CHECK(count(m) == (uint64_t)n);
@@ -102,8 +105,11 @@ static void collisions_and_contention(){
   CHECK(*m.lookup(1) == 11);
 
   CHECK(M::try_lock(m.locks[0]));
-  CHECK(m.update<1>(0, 3, 30) == M::Result::contention);
-  CHECK(m.update<2>(0, 1, 111) == M::Result::contention);
+  M::UpdateInfo info{true, 1};
+  CHECK(m.update<1>(0, 3, 30, &info) == M::Result::contention);
+  CHECK(!info.inserted && info.evicted == 0);
+  CHECK(m.update<2>(0, 1, 111, &info) == M::Result::contention);
+  CHECK(!info.inserted && info.evicted == 0);
   CHECK(m.erase(0, 1) == M::Result::contention);
   M::unlock(m.locks[0]);
   CHECK(*m.lookup(1) == 11);

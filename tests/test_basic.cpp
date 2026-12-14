@@ -56,17 +56,22 @@ int main(){
   CHECK(m->lookup(0) == nullptr);
   CHECK(m->lookup(1001) == nullptr);
 
-  CHECK(m->update<1>(0, 42, 1) == Map::Result::exists);
+  Map::UpdateInfo info{true, 1};
+  CHECK(m->update<1>(0, 42, 1, &info) == Map::Result::exists);
+  CHECK(!info.inserted && info.evicted == 0);
   CHECK(*m->lookup(42) == 420);
 
-  CHECK(m->update<2>(0, 42, 4242) == Map::Result::ok);
+  CHECK(m->update<2>(0, 42, 4242, &info) == Map::Result::ok);
+  CHECK(!info.inserted && info.evicted == 0);
   CHECK(*m->lookup(42) == 4242);
-  CHECK(m->update<2>(0, 424242, 1) == Map::Result::absent);
+  CHECK(m->update<2>(0, 424242, 1, &info) == Map::Result::absent);
+  CHECK(!info.inserted && info.evicted == 0);
 
-  bool ins = false;
-  CHECK(m->update<0>(0, 2001, 7, &ins) == Map::Result::ok && ins);
+  CHECK(m->update<0>(0, 2001, 7, &info) == Map::Result::ok);
+  CHECK(info.inserted && info.evicted == 0);
   CHECK(*m->lookup(2001) == 7);
-  CHECK(m->update<0>(0, 2001, 8, &ins) == Map::Result::ok && !ins);
+  CHECK(m->update<0>(0, 2001, 8, &info) == Map::Result::ok);
+  CHECK(!info.inserted && info.evicted == 0);
   CHECK(*m->lookup(2001) == 8);
 
   CHECK(m->erase(0, 2001) == Map::Result::ok);

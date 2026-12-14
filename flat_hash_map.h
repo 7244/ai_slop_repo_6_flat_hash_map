@@ -38,6 +38,13 @@ struct flat_hash_map{
     contention
   };
 
+  // Optional report written by update on every result. `evicted` counts entries
+  // this call removed to make room; it is always zero without LRU.
+  struct UpdateInfo{
+    bool inserted;
+    uint32_t evicted;
+  };
+
   struct Entry{
     uint64_t cached_hash;
     K key;
@@ -349,7 +356,8 @@ struct flat_hash_map{
   }
   // Evicts from this actor's sweep position until its own consume succeeds, about
   // one flwb block. Actors may evict at once; each victim is taken under its lock.
-  bool lru_evict(uintptr_t ti) noexcept{
+  template <bool Count>
+  bool lru_evict(uintptr_t ti, [[maybe_unused]] uint32_t& evicted) noexcept{
     auto& actor = spares[ti];
     uint32_t threshold = lru_threshold(lru_now());
     uint32_t laps = 0;
@@ -366,6 +374,9 @@ struct flat_hash_map{
         uint32_t id = actor.hand;
         actor.hand = id + 1 == storage_t::data_amount ? 0 : id + 1;
         if(lru_old(__atomic_load_n(&lru.stamps[id], __ATOMIC_RELAXED), threshold) && lru_try_evict(ti, id, threshold)){
+          if constexpr(Count){
+            ++evicted;
+          }
           break;
         }
         // A lap without a victim: adopt a later shared threshold if time has moved,
@@ -424,26 +435,36 @@ struct flat_hash_map{
     }
   }
 
-  template <uint64_t Flags, typename Inserted = decltype(nullptr)>
-  Result update(uintptr_t ti, const K& key, const V& value, Inserted inserted = nullptr) noexcept{
+  template <uint64_t Flags, typename Info = decltype(nullptr)>
+  Result update(uintptr_t ti, const K& key, const V& value, [[maybe_unused]] Info info = nullptr) noexcept{
     static_assert(Flags <= 2, "flags must be BPF_ANY (0), BPF_NOEXIST (1) or BPF_EXIST (2)");
+    static_assert(std::is_same_v<Info, decltype(nullptr)> || std::is_same_v<Info, UpdateInfo*>,
+      "info must be UpdateInfo* or nullptr");
+    constexpr bool has_info = !std::is_same_v<Info, decltype(nullptr)>;
 
     uint64_t h = hash_for(key);
     uint32_t b = bucket_of(h);
     auto& word = locks[b];
+    uint32_t evicted = 0;
+    auto report = [&](Result result, bool inserted) noexcept{
+      if constexpr(has_info){
+        *info = UpdateInfo{inserted, evicted};
+      }
+      return result;
+    };
   [[maybe_unused]] retry:  // at most once, after an eviction that left a reserved ID
     if(!try_lock(word)){
-      return Result::contention;
+      return report(Result::contention, false);
     }
     uint32_t* link = find_locked(b, h, key);
     uint32_t id = *link;
     if(id != EMPTY && Flags == 1){
       unlock(word);
-      return Result::exists;
+      return report(Result::exists, false);
     }
     if(id == EMPTY && Flags == 2){
       unlock(word);
-      return Result::absent;
+      return report(Result::absent, false);
     }
 
     uint32_t nid;
@@ -459,12 +480,12 @@ struct flat_hash_map{
       if(nid == storage_t::invalid){
         unlock(word);
         if constexpr(lru_enabled){
-          if(lru_evict(ti)){
+          if(lru_evict<has_info>(ti, evicted)){
             goto retry;
           }
-          return Result::contention;
+          return report(Result::contention, false);
         }
-        return Result::full;
+        return report(Result::full, false);
       }
     }else{
       nid = spares[ti].id;
@@ -487,10 +508,7 @@ struct flat_hash_map{
     }else if constexpr(lru_enabled){
       lru_count_insert(ti);
     }
-    if constexpr(!std::is_same_v<Inserted, decltype(nullptr)>){
-      *inserted = id == EMPTY;
-    }
-    return Result::ok;
+    return report(Result::ok, id == EMPTY);
   }
 
   Result erase(uintptr_t ti, const K& key) noexcept{

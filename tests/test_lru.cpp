@@ -130,10 +130,13 @@ static void exhausted_semantics(){
     CHECK(retry<M>([&]{ return m->template update<1>(0, k, make(k, k)); }) == M::Result::ok);
   }
   uint64_t c0 = count(*m);
-  CHECK(m->template update<2>(0, N + 1, make(N + 1, 0)) == M::Result::absent);
-  CHECK(m->template update<1>(0, N - 1, make(N - 1, 0)) == M::Result::exists);
-  bool inserted = true;
-  CHECK(m->template update<0>(0, N - 2, make(N - 2, 7), &inserted) == M::Result::ok && !inserted);
+  typename M::UpdateInfo info{true, 1};
+  CHECK(m->template update<2>(0, N + 1, make(N + 1, 0), &info) == M::Result::absent);
+  CHECK(!info.inserted && info.evicted == 0);
+  CHECK(m->template update<1>(0, N - 1, make(N - 1, 0), &info) == M::Result::exists);
+  CHECK(!info.inserted && info.evicted == 0);
+  CHECK(m->template update<0>(0, N - 2, make(N - 2, 7), &info) == M::Result::ok);
+  CHECK(!info.inserted && info.evicted == 0);
   CHECK(count(*m) == c0);
 
   for(uint64_t k = N - C / 2; k < N; ++k){
@@ -144,13 +147,46 @@ static void exhausted_semantics(){
   CHECK(survivors.size() == c0 - C / 2);
   // Fewer than Capacity live entries remain throughout, so no insert may evict.
   for(uint64_t k = 0; k < C / 4; ++k){
-    bool fresh = false;
-    CHECK(m->template update<1>(1, N + k, make(N + k, 0), &fresh) == M::Result::ok && fresh);
+    typename M::UpdateInfo fresh{true, 1};
+    CHECK(m->template update<1>(1, N + k, make(N + k, 0), &fresh) == M::Result::ok);
+    CHECK(fresh.inserted && fresh.evicted == 0);
   }
   for(uint64_t k : survivors){
     CHECK(m->lookup(k) != nullptr);
   }
   CHECK(count(*m) == c0 - C / 2 + C / 4);
+}
+
+// Every new entry is either still live or reported evicted, including evictions
+// made by rounds that end in contention.
+template <Lru Mode>
+static void eviction_counts(){
+  constexpr uint64_t C = 4096;
+  using M = flat_hash_map<uint64_t, Value, C, 4, 64, 4096, Mode>;
+  auto m = std::make_unique<M>();
+  constexpr uint64_t N = 4 * C;
+  uint64_t evicted = 0;
+  for(uint64_t k = 0; k < N; ++k){
+    for(int attempt = 0;; ++attempt){
+      CHECK(attempt < 1000000);
+      typename M::UpdateInfo info{true, 1};
+      auto r = m->template update<1>(0, k, make(k, k), &info);
+      evicted += info.evicted;
+      CHECK(r != M::Result::full);
+      CHECK(k >= C || info.evicted == 0);
+      if(r != M::Result::contention){
+        CHECK(r == M::Result::ok && info.inserted);
+        break;
+      }
+      CHECK(!info.inserted);
+      std::this_thread::yield();
+    }
+  }
+  uint64_t live = count(*m);
+  std::printf("eviction_counts %s C=%llu: live=%llu evicted=%llu\n",
+    name(Mode), (unsigned long long)C, (unsigned long long)live, (unsigned long long)evicted);
+  CHECK(live < N);
+  CHECK(evicted == N - live);
 }
 
 // Untouched entries stay evictable however far the clock runs, past full wraps of
@@ -220,6 +256,7 @@ static void concurrent(){
   std::atomic<bool> start{false};
   std::atomic<bool> stop{false};
   std::atomic<uint64_t> contentions{0};
+  std::atomic<uint64_t> evictions{0};
   std::atomic<uint64_t> reads{0};
   std::vector<std::thread> readers;
   for(int r = 0; r < 2; ++r){
@@ -255,15 +292,20 @@ static void concurrent(){
         std::this_thread::yield();
       }
       uint64_t local_contentions = 0;
+      uint64_t local_evictions = 0;
       for(uint64_t seq = 0; seq < PerWriter; ++seq){
         uint64_t k = ((uint64_t)ti << 40) | seq;
         for(;;){
-          auto r = m->template update<1>(ti, k, make(k, seq));
+          typename M::UpdateInfo info{true, 1};
+          auto r = m->template update<1>(ti, k, make(k, seq), &info);
+          local_evictions += info.evicted;
           CHECK(r != M::Result::full);
           if(r == M::Result::ok){
+            CHECK(info.inserted);
             break;
           }
           CHECK(r == M::Result::contention);
+          CHECK(!info.inserted);
           ++local_contentions;
           std::this_thread::yield();
         }
@@ -282,6 +324,7 @@ static void concurrent(){
         }
       }
       contentions += local_contentions;
+      evictions += local_evictions;
     });
   }
   start.store(true, std::memory_order_release);
@@ -297,11 +340,14 @@ static void concurrent(){
     CHECK(m->lookup_copy(HotBase + h, v) == M::Result::ok && intact(HotBase + h, v));
   }
   uint64_t live = count(*m);
-  std::printf("concurrent %s C=%llu T=%zu block=%zu round=%zu: live=%llu contentions=%llu reads=%llu\n",
+  uint64_t evicted = evictions.load();
+  std::printf("concurrent %s C=%llu T=%zu block=%zu round=%zu: live=%llu evicted=%llu contentions=%llu reads=%llu\n",
     name(Mode), (unsigned long long)C, T, M::storage_t::data_per_block, M::lru_round,
-    (unsigned long long)live, (unsigned long long)contentions.load(), (unsigned long long)reads.load());
+    (unsigned long long)live, (unsigned long long)evicted,
+    (unsigned long long)contentions.load(), (unsigned long long)reads.load());
   CHECK(reads.load() > 0);
   CHECK(live <= M::slot_capacity());
+  CHECK(evicted == Hot + T * PerWriter - live);
   // Concurrent evictors stop when their own allocation succeeds, so the total
   // shortfall stays near one round (about Capacity/BlockDivisor), not T rounds.
   CHECK(live + 2 * M::lru_round + T >= C);
@@ -315,6 +361,8 @@ int main(){
   hot_keys<Lru::write>();
   hot_keys<Lru::access>();
   exhausted_semantics();
+  eviction_counts<Lru::write>();
+  eviction_counts<Lru::access>();
   clock_wrap();
   tiny<1, 1, 1>();
   tiny<31, 4, 4>();

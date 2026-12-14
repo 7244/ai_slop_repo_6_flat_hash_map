@@ -32,10 +32,11 @@ using Cache = flat_hash_map<MyKey, MyVal, 60000, 8,
 
 Map* map = new Map;   // construct once, then share with other threads
 
-auto r = map->update<1>(actor, key, value);   // BPF_NOEXIST
-MyVal* p = map->lookup(key);                  // nullptr when absent
+Map::UpdateInfo info;
+auto r = map->update<1>(actor, key, value, &info); // BPF_NOEXIST, inserted/evicted
+MyVal* p = map->lookup(key);                       // nullptr when absent
 MyVal copy;
-r = map->lookup_copy(key, copy);              // ok / absent
+r = map->lookup_copy(key, copy);                   // ok / absent
 map->iterate([](const MyKey& k, MyVal& copied_value){});
 ```
 
@@ -55,15 +56,20 @@ keeps absolute pointers in its per-actor caches.
 
 ## Operations
 
-- `update<Flags>(actor, key, value[, bool* inserted])`, flags checked at compile
-  time:
+- `update<Flags>(actor, key, value[, UpdateInfo* info])`, flags checked at
+  compile time:
   - `0` (`BPF_ANY`): insert or replace.
   - `1` (`BPF_NOEXIST`): insert only when absent.
   - `2` (`BPF_EXIST`): replace only when present, including at full capacity.
 
-  If `inserted` is omitted, its write is compiled out. If given, it must be
-  non-null (not checked); on `ok` it says whether the key was inserted. A
-  backend with runtime flags dispatches itself, e.g.
+  `UpdateInfo` (nested in the map type) is `{ bool inserted; uint32_t evicted; }`.
+  If `info` is given,
+  every result writes both fields; it must be non-null (not checked). `inserted`
+  is true only for `ok` when a new key was linked; it is false on replaces and
+  on `exists`, `absent`, `full`, and `contention`. `evicted` is the number of
+  entries this call evicted, on every result, and is always 0 without LRU. If
+  `info` is omitted, both writes are compiled out. A backend with runtime flags
+  dispatches itself, e.g.
   `switch(flags){ case 0: return m.update<0>(...); ... default: return -EINVAL; }`.
   Templated code needs `m.template update<1>(...)`.
 - `erase(actor, key)`: delete or report absent.
@@ -80,13 +86,14 @@ yourself.
 
 Results are `ok / exists / absent / full / contention`; a BPF backend maps them
 to `0 / EEXIST / ENOENT / E2BIG / EAGAIN`. `contention` means the bucket's
-writer lock was busy and nothing changed (membership, values, and `inserted`).
-Retry it where a completed operation is required; never treat it as exists,
-absent, or full. `full` means upstream safe consume reported exhaustion, never
-before `Capacity` live entries. LRU maps never return `full`; an insert that
-could not finish its eviction returns `contention` instead. In LRU maps an
-insert's `contention` leaves its own key, value, and `inserted` unchanged, but
-other keys may already have been evicted (see [LRU eviction](#lru-eviction)).
+writer lock was busy; membership and values did not change, though `info` is
+still written. Retry it where a completed operation is required; never treat it
+as exists, absent, or full. `full` means upstream safe consume reported
+exhaustion, never before `Capacity` live entries. LRU maps never return `full`;
+an insert that could not finish its eviction returns `contention` instead. In
+LRU maps an insert's `contention` leaves its own key and value unchanged, but
+other keys may already have been evicted; `info.evicted` reports them (see
+[LRU eviction](#lru-eviction)).
 
 Every concurrent writer needs its own actor index below `MaxThreads`. Indexes
 are not checked; an out-of-range index is undefined behavior. An index may be
@@ -147,9 +154,19 @@ thread count**. Set `BlockDivisor = 100` for batches of about 1%. A larger
 divisor also shrinks `flwb`'s slot overhead but makes block exchanges more
 frequent. A round that evicts two blocks without allocating, or that cannot
 find a victim, returns `contention`. The inserted key is then still absent, but
-the entries this round already evicted stay evicted. A round that does allocate
-still returns `contention` if the bucket lock is busy on the retry; it keeps
-the reserved ID, and its evictions likewise stay.
+the entries this round already evicted stay evicted and are reported in
+`info.evicted`. A round that does allocate still returns `contention` if the
+bucket lock is busy on the retry; it keeps the reserved ID, and its evictions
+likewise stay.
+
+**Reporting evictions.** `UpdateInfo::evicted` counts what a call removed, on
+every result. If a call evicts and then returns `ok` for a replace, `contention`,
+`exists`, or `absent`, it still reports the victims it already removed, so
+summing over calls is exact: with no erases, successful inserts of new keys
+minus live entries equals reported evictions. An insert that finds a slot
+reports 0; an insert into a full map reports its whole round, normally about one
+block and up to two. Sum it over a window to measure eviction pressure; the map
+keeps no clock or window of its own.
 
 Eviction is approximate: ticks are coarse, threshold samples are statistical,
 and a reader's stamp can race with recycling and refresh another key. In tests,
@@ -159,8 +176,9 @@ more often than every few percent of `Capacity` inserts are never evicted.
 Only inserts that lack a slot evict. `update<2>`, replaces, `exists`/`absent`
 results, and inserts after erases that left fewer than `Capacity` entries live
 behave as in an `off` map. If the key appeared while an actor was evicting, the
-retry reports `exists` (or replaces, for `update<0>`) after the evictions, and
-the actor keeps its reserved ID (at most one per actor) for its next insert.
+retry reports `exists` (or replaces, for `update<0>`) after the evictions, which
+`info.evicted` reports, and the actor keeps its reserved ID (at most one per
+actor) for its next insert.
 
 ## Keys and values
 
@@ -302,9 +320,10 @@ locks are held, independent bucket writers, and concurrent full-capacity
 allocation/recycling. LRU tests cover unchanged `off` layout, insertion-order
 eviction and the live-count floor when streaming, survival of rewritten keys
 (both modes) and of read-only keys (`access` only), unchanged non-inserting
-semantics at exhaustion, stamp ages staying bounded and untouched keys staying
-evictable while the clock runs past full wraps, tiny maps, and concurrent writers with value-checking
-readers at 4 and 32 actors.
+semantics at exhaustion, exact eviction accounting across every result
+(including rounds that end in `contention`), stamp ages staying bounded and
+untouched keys staying evictable while the clock runs past full wraps, tiny
+maps, and concurrent writers with value-checking readers at 4 and 32 actors.
 
 ## Benchmarks
 
