@@ -35,7 +35,7 @@ static typename M::Result retry(Fn&& fn){
 template <uintptr_t Buckets>
 static void churn(){
   constexpr uint64_t C = 64;
-  using M = flat_hash_map<uint64_t, Value, C, 4, 4, Buckets>;
+  using M = flat_hash_map<uint64_t, Value, C, 4, Buckets>;
   M m{};
   for(uint64_t k = 0; k < C; ++k){
     CHECK(m.template update<1>(0, k, {k, 0, UINT64_MAX}) == M::Result::ok);

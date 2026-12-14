@@ -50,8 +50,8 @@ static typename M::Result retry(Fn&& fn){
 
 static void layout(){
   using Off = flat_hash_map<uint64_t, Value, 1000, 4>;
-  using Write = flat_hash_map<uint64_t, Value, 1000, 4, 4, 1024, Lru::write>;
-  using Access = flat_hash_map<uint64_t, Value, 1000, 4, 4, 1024, Lru::access>;
+  using Write = flat_hash_map<uint64_t, Value, 1000, 4, 1024, Lru::write>;
+  using Access = flat_hash_map<uint64_t, Value, 1000, 4, 1024, Lru::access>;
   // Stamps live outside entries, so entries are identical in every mode.
   static_assert(sizeof(Off::Entry) == sizeof(Write::Entry) && sizeof(Off::Entry) == sizeof(Access::Entry));
   static_assert(sizeof(Write) >= sizeof(Off) + Write::slot_capacity() * sizeof(uint32_t));
@@ -59,9 +59,9 @@ static void layout(){
 }
 
 // One actor streams unique keys: every insert succeeds, recent keys stay, old keys go.
-template <Lru Mode, uint64_t C, uintptr_t T, uintptr_t D>
+template <Lru Mode, uint64_t C, uintptr_t T>
 static void streaming(){
-  using M = flat_hash_map<uint64_t, Value, C, T, D, std::bit_ceil(C), Mode>;
+  using M = flat_hash_map<uint64_t, Value, C, T, std::bit_ceil(C), Mode>;
   auto m = std::make_unique<M>();
   constexpr uint64_t N = 20 * C;
   uint64_t min_live = UINT64_MAX;
@@ -94,7 +94,7 @@ static void streaming(){
 template <Lru Mode>
 static void hot_keys(){
   constexpr uint64_t C = 4096;
-  using M = flat_hash_map<uint64_t, Value, C, 4, 64, 4096, Mode>;
+  using M = flat_hash_map<uint64_t, Value, C, 4, 4096, Mode>;
   auto m = std::make_unique<M>();
   constexpr uint64_t Hot = 1000000000;
   constexpr uint64_t ReadOnly = 2000000000;
@@ -123,7 +123,7 @@ static void hot_keys(){
 // Once evicting, only inserts that lack a slot evict; other operations behave as without LRU.
 static void exhausted_semantics(){
   constexpr uint64_t C = 4096;
-  using M = flat_hash_map<uint64_t, Value, C, 4, 64, 4096, Lru::write>;
+  using M = flat_hash_map<uint64_t, Value, C, 4, 4096, Lru::write>;
   auto m = std::make_unique<M>();
   constexpr uint64_t N = 3 * C;
   for(uint64_t k = 0; k < N; ++k){
@@ -162,7 +162,7 @@ static void exhausted_semantics(){
 template <Lru Mode>
 static void eviction_counts(){
   constexpr uint64_t C = 4096;
-  using M = flat_hash_map<uint64_t, Value, C, 4, 64, 4096, Mode>;
+  using M = flat_hash_map<uint64_t, Value, C, 4, 4096, Mode>;
   auto m = std::make_unique<M>();
   constexpr uint64_t N = 4 * C;
   uint64_t evicted = 0;
@@ -195,7 +195,7 @@ static void eviction_counts(){
 // full re-aging pass, while insert/erase churn keeps the map below capacity.
 static void clock_wrap(){
   constexpr uint64_t C = 128;
-  using M = flat_hash_map<uint64_t, Value, C, 1, 4, C, Lru::write>;
+  using M = flat_hash_map<uint64_t, Value, C, 1, C, Lru::write>;
   static_assert(M::lru_interval == 1 && M::lru_flush == 1);
   auto m = std::make_unique<M>();
   constexpr uint64_t Old = C / 2;
@@ -229,10 +229,10 @@ static void clock_wrap(){
   }
 }
 
-// Every map size, thread count and divisor still evicts and inserts, including tiny maps.
-template <uint64_t C, uintptr_t T, uintptr_t D>
+// Every map size and thread count still evicts and inserts, including tiny maps.
+template <uint64_t C, uintptr_t T>
 static void tiny(){
-  using M = flat_hash_map<uint64_t, Value, C, T, D, std::bit_ceil(C), Lru::write>;
+  using M = flat_hash_map<uint64_t, Value, C, T, std::bit_ceil(C), Lru::write>;
   auto m = std::make_unique<M>();
   for(uint64_t k = 0; k < 200 * C; ++k){
     uintptr_t ti = k % T;
@@ -243,9 +243,9 @@ static void tiny(){
 }
 
 // Writers stream unique keys concurrently and refresh shared hot keys; readers check integrity.
-template <Lru Mode, uint64_t C, uintptr_t T, uintptr_t D>
+template <Lru Mode, uint64_t C, uintptr_t T>
 static void concurrent(){
-  using M = flat_hash_map<uint64_t, Value, C, T, D, std::bit_ceil(C), Mode>;
+  using M = flat_hash_map<uint64_t, Value, C, T, std::bit_ceil(C), Mode>;
   auto m = std::make_unique<M>();
   constexpr uint64_t Hot = 16;
   constexpr uint64_t HotBase = uint64_t(1) << 60;
@@ -349,26 +349,26 @@ static void concurrent(){
   CHECK(live <= M::slot_capacity());
   CHECK(evicted == Hot + T * PerWriter - live);
   // Concurrent evictors stop when their own allocation succeeds, so the total
-  // shortfall stays near one round (about Capacity/BlockDivisor), not T rounds.
+  // shortfall stays near one round, not T rounds.
   CHECK(live + 2 * M::lru_round + T >= C);
 }
 
 int main(){
   layout();
-  streaming<Lru::write, 4096, 4, 64>();
-  streaming<Lru::access, 4096, 4, 64>();
-  streaming<Lru::write, 65536, 8, 100>();
+  streaming<Lru::write, 4096, 4>();
+  streaming<Lru::access, 4096, 4>();
+  streaming<Lru::write, 65536, 8>();
   hot_keys<Lru::write>();
   hot_keys<Lru::access>();
   exhausted_semantics();
   eviction_counts<Lru::write>();
   eviction_counts<Lru::access>();
   clock_wrap();
-  tiny<1, 1, 1>();
-  tiny<31, 4, 4>();
-  tiny<100, 16, 100>();
-  concurrent<Lru::write, 8192, 4, 64>();
-  concurrent<Lru::access, 8192, 4, 64>();
-  concurrent<Lru::write, 32768, 32, 100>();
+  tiny<1, 1>();
+  tiny<31, 4>();
+  tiny<100, 16>();
+  concurrent<Lru::write, 8192, 4>();
+  concurrent<Lru::access, 8192, 4>();
+  concurrent<Lru::write, 32768, 32>();
   std::puts("LRU PASS");
 }

@@ -43,9 +43,9 @@ struct InneripQueryData{
 static_assert(sizeof(FiveTuple) == 13);
 static_assert(sizeof(RateLimitKey) == 12);
 
-template <uintptr_t C, uintptr_t T, uintptr_t D>
+template <uintptr_t C, uintptr_t T>
 static void capacity_test(){
-  using M = flat_hash_map<int, int, C, T, D>;
+  using M = flat_hash_map<int, int, C, T>;
   M m;
   for(uintptr_t actor = 0; actor < T; ++actor){
     for(int round = 0; round < 8; ++round){
@@ -86,7 +86,7 @@ static void capacity_test(){
 }
 
 static void collisions_and_contention(){
-  using M = flat_hash_map<int, int, 4, 2, 4, 1>;
+  using M = flat_hash_map<int, int, 4, 2, 1>;
   M m{};
   for(int k = 0; k < 4; ++k){
     CHECK(m.update<1>(0, k, k) == M::Result::ok);
@@ -193,13 +193,13 @@ static void bytewise_keys(){
 }
 
 int main(){
-  capacity_test<1, 1, 4>();
-  capacity_test<4, 1, 4>();
-  capacity_test<4, 2, 1>();
-  capacity_test<1, 8, 4>();
-  capacity_test<17, 4, 4>();
-  capacity_test<65, 8, 1>();
-  capacity_test<257, 4, 8>();
+  capacity_test<1, 1>();
+  capacity_test<4, 1>();
+  capacity_test<4, 2>();
+  capacity_test<1, 8>();
+  capacity_test<17, 4>();
+  capacity_test<65, 8>();
+  capacity_test<257, 4>();
   collisions_and_contention();
   backend_types();
   bytewise_keys();

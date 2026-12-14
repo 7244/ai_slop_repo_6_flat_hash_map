@@ -234,7 +234,7 @@ int main(int argc, char** argv){
     map_benches<Key13>();
   }else{
     for(unsigned threads : {1u, 4u, 8u}){
-      using Pool = flwb_t<uint32_t, MaxThreads, 8192, flwb_settings_t{.block_total_divisor = 4, .implement_rotate = true}>;
+      using Pool = flwb_t<uint32_t, MaxThreads, 8192, flwb_settings_t{.implement_rotate = true}>;
       allocator_bench<Pool, 1>("flwb cached", threads);
       allocator_bench<CasPool, 1>("CAS stack pairs", threads);
       allocator_bench<Pool, 1024>("flwb burst", threads);

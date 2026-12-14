@@ -72,9 +72,9 @@ static void percentiles(std::vector<uint32_t>& ns, Sample& s, Metric p50){
   s[p50 + 3] = (double)ns.back();
 }
 
-template <Lru L, uintptr_t D>
+template <Lru L>
 struct Bench{
-  using M = flat_hash_map<uint64_t, uint64_t, C, T, D, C, L>;
+  using M = flat_hash_map<uint64_t, uint64_t, C, T, C, L>;
   std::unique_ptr<M> m = std::make_unique<M>();
   // Keys [base, base + C) are the most recent; all are present in `off`.
   uint64_t base = 0;
@@ -297,17 +297,17 @@ struct Config{
   Sample median;
 };
 
-template <Lru L, uintptr_t D>
+template <Lru L>
 static Config run_config(const char* name, unsigned samples, uint64_t& checksum){
   std::vector<std::vector<double>> values(metric_count);
   for(unsigned i = 0; i < samples; ++i){
     Sample s = {};
-    Bench<L, D>::sample(s, checksum);
+    Bench<L>::sample(s, checksum);
     for(unsigned m = 0; m < metric_count; ++m){
       values[m].push_back(s[m]);
     }
   }
-  Config c{name, Bench<L, D>::M::storage_t::data_per_block, {}};
+  Config c{name, Bench<L>::M::storage_t::data_per_block, {}};
   for(unsigned m = 0; m < metric_count; ++m){
     std::sort(values[m].begin(), values[m].end());
     c.median[m] = values[m][values[m].size() / 2];
@@ -350,11 +350,9 @@ int main(int argc, char** argv){
 
   uint64_t checksum = 0;
   Config configs[] = {
-    run_config<Lru::off, 4>("off D=4", samples, checksum),
-    run_config<Lru::off, 100>("off D=100", samples, checksum),
-    run_config<Lru::write, 4>("write D=4", samples, checksum),
-    run_config<Lru::write, 100>("write D=100", samples, checksum),
-    run_config<Lru::access, 100>("access D=100", samples, checksum),
+    run_config<Lru::off>("off", samples, checksum),
+    run_config<Lru::write>("write", samples, checksum),
+    run_config<Lru::access>("access", samples, checksum),
   };
 
   std::printf("Capacity=%llu MaxThreads=%zu, 8-byte keys and values, median of %u samples\n"

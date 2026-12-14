@@ -12,7 +12,7 @@ struct alignas(8) Padded{
 static_assert(sizeof(Padded) == 8 && alignof(Padded) == 8);
 
 static void padded_representations(){
-  using M = flat_hash_map<Padded, Padded, 2, 1, 4, 1>;
+  using M = flat_hash_map<Padded, Padded, 2, 1, 1>;
   M m{};
   Padded a;
   Padded b;

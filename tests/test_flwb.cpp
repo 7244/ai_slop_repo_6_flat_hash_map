@@ -8,7 +8,7 @@
 static std::atomic<int> failures{0};
 #define CHECK(c) do{ if(!(c)){ std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } }while(0)
 
-// The map's settings: safe consume (the default) and rotate.
+// Upstream flwb with safe consume (the default) and rotate; D varies block sizing.
 template <uintptr_t C, uintptr_t T, uintptr_t D, bool Rotate = true>
 using pool_t = flwb_t<uint64_t, T, C, flwb_settings_t{.block_total_divisor = D, .implement_rotate = Rotate}>;
 

@@ -44,7 +44,7 @@ static void check_unlocked(M& m){
 
 // Every result path, including early returns, must release the bucket lock.
 static void lock_released_on_every_result(){
-  using M = flat_hash_map<uint32_t, uint32_t, 16, 1, 1, 4>;
+  using M = flat_hash_map<uint32_t, uint32_t, 16, 1, 4>;
   M m{};
   CHECK(m.update<1>(0, 1, 10) == M::Result::ok);
   check_unlocked(m);
@@ -69,9 +69,9 @@ static void lock_released_on_every_result(){
   check_unlocked(m);
 }
 
-template <uintptr_t C, uintptr_t T, uintptr_t D>
+template <uintptr_t C, uintptr_t T>
 static void concurrent_recycling(){
-  using M = flat_hash_map<uint32_t, uint32_t, C, T, D>;
+  using M = flat_hash_map<uint32_t, uint32_t, C, T>;
   M m{};
   std::barrier phase(T);
   std::thread writers[T];
@@ -108,9 +108,9 @@ static void concurrent_recycling(){
   }
 }
 
-template <uintptr_t C, uintptr_t T, uintptr_t D>
+template <uintptr_t C, uintptr_t T>
 static void idle_caches(){
-  using M = flat_hash_map<uint32_t, uint32_t, C, T, D>;
+  using M = flat_hash_map<uint32_t, uint32_t, C, T>;
   M m{};
   for(uintptr_t actor = 0; actor < T; ++actor){
     for(unsigned round = 0; round < 32; ++round){
@@ -139,15 +139,15 @@ static void idle_caches(){
 int main(){
   independent_buckets();
   lock_released_on_every_result();
-  concurrent_recycling<1, 8, 4>();
-  concurrent_recycling<31, 4, 4>();
-  concurrent_recycling<65, 8, 1>();
-  concurrent_recycling<257, 4, 8>();
-  idle_caches<7, 1, 1>();
-  idle_caches<4, 2, 1>();
-  idle_caches<1, 8, 4>();
-  idle_caches<17, 4, 4>();
-  idle_caches<65, 8, 1>();
-  idle_caches<257, 4, 8>();
+  concurrent_recycling<1, 8>();
+  concurrent_recycling<31, 4>();
+  concurrent_recycling<65, 8>();
+  concurrent_recycling<257, 4>();
+  idle_caches<7, 1>();
+  idle_caches<4, 2>();
+  idle_caches<1, 8>();
+  idle_caches<17, 4>();
+  idle_caches<65, 8>();
+  idle_caches<257, 4>();
   std::puts("WRITERS PASS");
 }

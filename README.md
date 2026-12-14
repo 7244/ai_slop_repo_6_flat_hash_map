@@ -24,11 +24,11 @@ make -C tests test
 ```cpp
 using Map = flat_hash_map<MyKey, MyVal,
   /*Capacity*/ 60000, /*MaxThreads*/ 8,
-  /*BlockDivisor*/ 4, /*BucketCount*/ 65536>;   // last two optional
+  /*BucketCount*/ 65536>;   // last two optional
 
-// Inserts evict near-least-recently-used entries, ~1% at a time, instead of failing.
+// Inserts evict a block of near-least-recently-used entries instead of failing.
 using Cache = flat_hash_map<MyKey, MyVal, 60000, 8,
-  /*BlockDivisor*/ 100, /*BucketCount*/ 65536, flat_hash_map_lru::access>;
+  /*BucketCount*/ 65536, flat_hash_map_lru::access>;
 
 Map* map = new Map;   // construct once, then share with other threads
 
@@ -42,13 +42,17 @@ map->iterate([](const MyKey& k, MyVal& copied_value){});
 
 - `Capacity`: guaranteed minimum number of live entries.
 - `MaxThreads`: number of writer actor indexes.
-- `BlockDivisor`: passed to upstream as `flwb_settings_t::block_total_divisor`.
 - `BucketCount`: defaults to `std::bit_ceil(Capacity)`. Fewer buckets save
   memory but lengthen chains and raise writer contention. Each bucket costs 12
   bytes: an 8-byte `{head, sequence}` read by lookups and a 4-byte writer lock.
 - `Lru`: `flat_hash_map_lru::off` (default), `write` or `access`; see
   [LRU eviction](#lru-eviction). `off` generates the same code as a map
   without the parameter.
+
+Block sizing is delegated to `flwb`: the map leaves
+`flwb_settings_t::block_total_divisor` at its default (16 at the pinned
+revision). The resulting block size is `storage_t::data_per_block`; it controls
+allocation granularity, slot overhead, and the LRU eviction batch.
 
 The map is ready after construction. It must stay at one address while in use
 (never moved, copied, or accessed through a second mapping), because `flwb`
@@ -146,12 +150,12 @@ threshold's age against a fresh clock reading.
 
 **Batch size.** At exhaustion `flwb` makes IDs allocatable again only a whole
 block at a time, so a round evicts about one block,
-`Capacity / (MaxThreads · BlockDivisor)` entries (at least 1). Rounds in other
-actors run concurrently with no global lock, but each stops at its own
-allocation, so even with every actor evicting at once the shortfall is about
-`MaxThreads` blocks, i.e. `Capacity / BlockDivisor`, **regardless of
-thread count**. Set `BlockDivisor = 100` for batches of about 1%. A larger
-divisor also shrinks `flwb`'s slot overhead but makes block exchanges more
+`storage_t::data_per_block` entries (at least 1). Rounds in other actors run
+concurrently with no global lock, but each stops at its own allocation, so even
+with every actor evicting at once the shortfall is about `MaxThreads` blocks,
+`lru_round = MaxThreads · data_per_block`. Block size follows `flwb`'s default
+`block_total_divisor` (16 at the pinned revision): smaller blocks evict more
+precisely and shrink slot-overhead rounding, but make block exchanges more
 frequent. A round that evicts two blocks without allocating, or that cannot
 find a victim, returns `contention`. The inserted key is then still absent, but
 the entries this round already evicted stay evicted and are reported in
@@ -283,13 +287,15 @@ at exhaustion: after `full`, an erase guarantees room for another insert only
 once fewer than `Capacity` entries are live.
 
 With `T=MaxThreads` and `C=Capacity` the map uses
-`flwb_t<Entry,T,C+T,{.block_total_divisor=BlockDivisor,.implement_safe_consume=true,.implement_rotate=true}>`:
-`C` live entries plus one spare per actor. Upstream sizes blocks and slots
-(one extra block for `rotate`), guarantees `C+T` IDs, and makes `consume`
-return `invalid` instead of spinning when fewer than `T` full blocks remain
-shared. The `T` spares are taken at construction with `consume_unsafe` (each
-from its actor's initial cache, so it cannot fail), so at least `C` inserts
-succeed; more may succeed depending on how free IDs sit in actor caches. Block
+`flwb_t<Entry,T,C+T,{.implement_rotate=true}>`: `C` live entries plus one spare
+per actor. Upstream sizes blocks and slots from its default divisor (16 at the
+pinned revision; `storage_t::data_per_block` and `slot_capacity()` expose the
+result), guarantees `C+T` IDs, and with its default safe consume makes
+`consume` return `invalid` instead of spinning when fewer than `T` full blocks
+remain shared. The `T` spares are taken at construction with `consume_unsafe`
+(each from its actor's initial cache, so it cannot fail), so at least `C`
+inserts succeed; more may succeed depending on how free IDs sit in actor
+caches. Block
 exchanges use upstream's atomic rings and depend on other writers finishing
 theirs. Do not touch the embedded allocator directly.
 
@@ -340,10 +346,10 @@ alternately on one machine, and compare medians.
 - `make -C tests bench-hash`: hash and successful `lookup_copy` cost for
   4/8/12/13/24/64-byte keys over 8192 precomputed keys.
 - `make -C tests bench-lru`: `off` against `write`/`access` LRU at 2^20 entries
-  and 4 actors, with block divisors 4 and 100: inserts below capacity, replaces,
-  hit/skewed/miss lookups, streaming into a full map with 1 and 4 writers (mean
-  and per-insert p50/p99/p99.9/max; `off` erases the oldest key itself), and 2
-  readers beside 2 streaming writers. Needs 4 CPUs;
+  and 4 actors, using flwb's default block sizing: inserts below capacity,
+  replaces, hit/skewed/miss lookups, streaming into a full map with 1 and 4
+  writers (mean and per-insert p50/p99/p99.9/max; `off` erases the oldest key
+  itself), and 2 readers beside 2 streaming writers. Needs 4 CPUs;
   `BENCH_LRU_ARGS='--samples N'` (default 3).
 - `make -C tests bench-lookup-flat`: native lookup only, no libbpf or
   privileges. `BENCH_LOOKUP_ARGS='--samples 3 --repeat 256'` gives a short run.
