@@ -7,11 +7,15 @@ try-locks.
 
 ## Dependency and editable files
 
-**Editable code is limited to `flat_hash_map.h` and `tests/*`. Do not modify
+**Editable code is limited to `flat_hash_map*.h` and `tests/*`. Do not modify
 other code files.** `README.md` and `.gitignore` may also be maintained.
 
+`flat_hash_map_common.h` holds the shared hash helpers, `flat_hash_map.h` the
+chained map below, and `flat_hash_map_lossy.h` the fixed-set lossy map.
+
 `flwb.h` is an external dependency from [7244/flwb](https://github.com/7244/flwb),
-used unmodified and kept in `.gitignore`. Tested upstream revision
+used unmodified and kept in `.gitignore`, and needed only by `flat_hash_map.h`.
+Tested upstream revision
 `77da03d3fa8d725db16ebfe5d4a68d33998417d7`:
 
 ```sh
@@ -57,6 +61,49 @@ allocation granularity, slot overhead, and the LRU eviction batch.
 The map is ready after construction. It must stay at one address while in use
 (never moved, copied, or accessed through a second mapping), because `flwb`
 keeps absolute pointers in its per-actor caches.
+
+## Lossy fixed-set map
+
+`flat_hash_map_lossy.h` provides a fixed-set, lock-free alternative for
+bounded-loop environments such as eBPF:
+
+```cpp
+using Cache = flat_hash_map_lossy<MyKey, MyVal,
+  /*Capacity*/ 60000, /*MaxThreads*/ 8,
+  flat_hash_map_lru::access>;   // or off / write
+```
+
+Each key maps to one set of 16 ways. Without LRU, sets are
+`bit_ceil(ceil(Capacity / 8))` (2×–4× physical slots); with `write` or `access`
+LRU they are `bit_ceil(ceil(Capacity / 4))` (4×–8× physical slots), giving more
+headroom so sets fill less often before eviction. A set is one 64-byte line of
+32-bit tags (0 empty, 1 busy, otherwise high hash bits) followed by 16
+`{version, key, value}` entries in the same allocation; a miss reads one tag
+line, a hit normally reads the tag line and one entry line. `Capacity` is not a
+guarantee: a set has only 16 ways, and an insert into a full set either fails
+with `set_full` (`off`) or evicts that set's least recently used way (`write` /
+`access`). Erase frees a way, and `iterate` visits only stable ways.
+
+There is no `flwb`, no allocator, no bucket lock, and no retry loop. Writers
+claim a way with one CAS on its tag (`old -> busy`), write, bump the entry's
+32-bit version, and release the tag; a lost CAS or same-tag ABA check returns
+`contention` with the map unchanged (or the victim tag restored when evicting).
+Readers take no locks and write no map memory except the LRU order word in
+`access` mode; after an acquire fence they validate the tag then the version
+with ordered acquire loads around their copy, and immediately return
+`contention` (or `nullptr` from `lookup`) if either changed or a way is busy,
+never retrying. All scans are fixed loops over 16 ways.
+
+LRU keeps a packed 64-bit order word per set: 16 four-bit nibbles holding way
+indices MRU to LRU. `write` counts inserts and successful replaces as uses;
+`access` also counts `lookup`/`lookup_copy` hits; `iterate` never counts. A
+touch is one relaxed CAS; if it loses a race the reorder is skipped, so order
+is approximate under contention but always a valid permutation. Insert into a
+full set takes the LRU way, claims it, runs the same duplicate rescan, then
+overwrites the entry and moves the way to MRU. `Result` adds `set_full`;
+`UpdateInfo` is `{bool inserted; uint32_t evicted;}` with `evicted` 1 for a
+successful LRU eviction and 0 otherwise. `update`/`erase` keep the `ti` actor
+argument for API compatibility, though this path does not use actor state.
 
 ## Operations
 
@@ -330,6 +377,11 @@ semantics at exhaustion, exact eviction accounting across every result
 (including rounds that end in `contention`), stamp ages staying bounded and
 untouched keys staying evictable while the clock runs past full wraps, tiny
 maps, and concurrent writers with value-checking readers at 4 and 32 actors.
+Lossy-map tests cover set sizing/layout, CRUD flags, set-local `set_full`,
+busy-tag contention, bytewise/unaligned keys, iteration on copies, concurrent
+writers with validated readers, LRU write/access recency and eviction
+accounting, LRU headroom sizing, permutation integrity under concurrent
+updates, and concurrent insert/erase churn with duplicate checks.
 
 ## Benchmarks
 

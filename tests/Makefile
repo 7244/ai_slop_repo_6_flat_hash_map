@@ -13,13 +13,13 @@ PKG_CONFIG ?= pkg-config
 BENCH_LOOKUP_ARGS ?=
 BENCH_LRU_ARGS ?=
 
-TESTS = test_flwb test_basic test_backend test_hash test_atomic_copy test_writers test_concurrent test_churn test_lru
+TESTS = test_flwb test_basic test_backend test_hash test_atomic_copy test_writers test_concurrent test_churn test_lru test_lossy
 
 .PHONY: all test bench bench-hash bench-lru bench-lookup bench-lookup-flat clean
 
 all: $(addprefix $(BUILD)/,$(TESTS))
 
-$(BUILD)/%: %.cpp ../flwb.h ../flat_hash_map.h | $(BUILD)
+$(BUILD)/%: %.cpp ../flwb.h ../flat_hash_map.h ../flat_hash_map_common.h ../flat_hash_map_lossy.h | $(BUILD)
 	$(CXX) $(STD) $(WARN) $(OPT) $(INC) $(CXXFLAGS) $< -o $@ -pthread $(LDFLAGS)
 
 $(BUILD):
@@ -35,6 +35,7 @@ test: all
 	$(BUILD)/test_concurrent
 	$(BUILD)/test_churn
 	$(BUILD)/test_lru
+	$(BUILD)/test_lossy
 
 bench: $(BUILD)/bench_writers
 	$(BUILD)/bench_writers alloc
@@ -46,10 +47,10 @@ bench-hash: $(BUILD)/bench_hash
 bench-lru: $(BUILD)/bench_lru
 	$(BUILD)/bench_lru $(BENCH_LRU_ARGS)
 
-$(BUILD)/bench_lookup: bench_lookup.cpp bench_lookup_native.h bench_lookup_shared.h ../flwb.h ../flat_hash_map.h | $(BUILD)
+$(BUILD)/bench_lookup: bench_lookup.cpp bench_lookup_native.h bench_lookup_shared.h ../flwb.h ../flat_hash_map.h ../flat_hash_map_common.h | $(BUILD)
 	$(CXX) $(STD) $(WARN) $(OPT) $(INC) $(CXXFLAGS) $$($(PKG_CONFIG) --cflags libbpf) $< -o $@ -pthread $(LDFLAGS) $$($(PKG_CONFIG) --libs libbpf)
 
-$(BUILD)/bench_lookup_flat: bench_lookup_flat.cpp bench_lookup_native.h bench_lookup_shared.h ../flwb.h ../flat_hash_map.h | $(BUILD)
+$(BUILD)/bench_lookup_flat: bench_lookup_flat.cpp bench_lookup_native.h bench_lookup_shared.h ../flwb.h ../flat_hash_map.h ../flat_hash_map_common.h | $(BUILD)
 	$(CXX) $(STD) $(WARN) $(OPT) $(INC) $(CXXFLAGS) $< -o $@ -pthread $(LDFLAGS)
 
 $(BUILD)/bench_lookup.bpf.o: bench_lookup.bpf.c bench_lookup_shared.h | $(BUILD)
